@@ -32,6 +32,8 @@ pub struct Bus {
     pub boot_rom_enabled: bool,
     /// Activa el bloqueo de VRAM (modo 3) y OAM (modos 2 y 3); desactivado hasta la Fase 7.
     pub ppu_memory_lock: bool,
+    /// Si está activo, LY (`0xFF44`) lee siempre `0x90` (sin PPU o con `--doctor`).
+    pub fixed_ly: bool,
     /// Último valor escrito en el registro OAM DMA (`0xFF46`).
     pub dma_reg: u8,
     /// Indica si hay una transferencia OAM DMA en curso (160 M-cycles = 640 T-cycles).
@@ -59,6 +61,7 @@ impl Bus {
             boot_rom,
             boot_rom_enabled,
             ppu_memory_lock: false,
+            fixed_ly: false,
             dma_reg: 0xFF,
             dma_active: false,
             dma_source_high: 0,
@@ -170,8 +173,14 @@ impl Bus {
             0xFF40 | 0xFF42 | 0xFF43 | 0xFF45 | 0xFF47..=0xFF4B => self.ppu.read_reg(addr),
             // STAT: el bit 7 no existe físicamente y siempre lee 1.
             0xFF41 => self.ppu.read_reg(addr) | 0x80,
-            // LY: línea actual de escaneo (solo lectura).
-            0xFF44 => self.ppu.ly,
+            // LY: línea actual de escaneo (solo lectura); 0x90 fijo para gameboy-doctor.
+            0xFF44 => {
+                if self.fixed_ly {
+                    0x90
+                } else {
+                    self.ppu.ly
+                }
+            }
             // OAM DMA: devuelve el último byte alto escrito.
             0xFF46 => self.dma_reg,
             _ => 0xFF,

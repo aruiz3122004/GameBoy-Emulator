@@ -14,6 +14,7 @@ tests/roms/*
 # Logs de depuración (Game Boy Doctor genera millones de líneas)
 *.log
 doctor*.txt
+log*.txt
 
 # Sistema operativo / editores
 .DS_Store

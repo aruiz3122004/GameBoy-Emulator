@@ -46,16 +46,21 @@ impl Cpu {
         }
     }
 
-    /// Ejecuta un paso de CPU (siguiente opcode) y devuelve los T-cycles consumidos.
+    /// Ejecuta un paso de CPU y devuelve los T-cycles consumidos.
     ///
-    /// El despacho de interrupciones se añade en la Fase 2b; aquí solo se
-    /// despierta de `HALT` cuando `(IE & IF) != 0`.
+    /// Un paso es UNA de estas cosas: esperar en `HALT` (4 T-cycles), atender
+    /// una interrupción (20 T-cycles) o ejecutar una instrucción completa.
     pub fn step(&mut self, bus: &mut Bus) -> GbResult<u32> {
         if self.halted {
             if pending_interrupts(bus) == 0 {
                 return Ok(HALT_IDLE_CYCLES);
             }
+            // Cualquier interrupción pendiente despierta, aunque IME=0.
             self.halted = false;
+        }
+
+        if self.ime && pending_interrupts(bus) != 0 {
+            return Ok(self.service_interrupt(bus));
         }
 
         // EI solo surte efecto DESPUÉS de la instrucción que le sigue.
@@ -81,6 +86,33 @@ impl Cpu {
                 Err(err)
             }
         }
+    }
+
+    /// Indica si el próximo `step` ejecutará un opcode (y no un HALT en
+    /// espera ni el despacho de una interrupción). Lo usa `--doctor` para
+    /// escribir una línea solo antes de cada instrucción real.
+    #[must_use]
+    pub fn will_execute_instruction(&self, bus: &Bus) -> bool {
+        let pending = pending_interrupts(bus) != 0;
+        if self.halted && !pending {
+            return false;
+        }
+        !(self.ime && pending)
+    }
+
+    /// Atiende la interrupción pendiente de mayor prioridad: IME=0, borra su
+    /// bit en IF, apila PC y salta al vector. Cuesta 20 T-cycles (5 M-cycles).
+    fn service_interrupt(&mut self, bus: &mut Bus) -> u32 {
+        const INTERRUPT_DISPATCH_CYCLES: u32 = 20;
+        if let Some(interrupt) = bus.interrupts.highest_pending() {
+            self.ime = false;
+            self.ei_pending = false;
+            bus.interrupts.if_reg &= !interrupt.mask();
+            let pc = self.regs.pc;
+            self.push16(bus, pc);
+            self.regs.pc = interrupt.vector();
+        }
+        INTERRUPT_DISPATCH_CYCLES
     }
 
     /// Lee el byte en PC y avanza PC (salvo si hay HALT bug pendiente).
@@ -349,6 +381,38 @@ mod tests {
         cpu.step(&mut bus).unwrap();
         cpu.step(&mut bus).unwrap();
         assert_eq!(cpu.regs.a, 2);
+        assert_eq!(cpu.regs.pc, PROG + 2);
+    }
+
+    #[test]
+    fn interrupt_dispatch_respects_priority_and_costs_20_cycles() {
+        // Timer y STAT pendientes: se atiende primero STAT (0x48).
+        let (mut cpu, mut bus) = setup(&[0x00]);
+        cpu.ime = true;
+        cpu.regs.sp = 0xD000;
+        bus.interrupts.ie = 0x1F;
+        bus.interrupts.if_reg = 0xE0 | 0x06;
+        assert!(!cpu.will_execute_instruction(&bus));
+        assert_eq!(cpu.step(&mut bus).unwrap(), 20);
+        assert_eq!(cpu.regs.pc, 0x0048);
+        assert!(!cpu.ime);
+        assert_eq!(bus.interrupts.if_reg & 0x1F, 0x04);
+        assert_eq!(cpu.pop16(&bus), PROG);
+    }
+
+    #[test]
+    fn halt_wakes_without_dispatch_when_ime_is_off() {
+        // HALT ; INC A  con IME=0: despierta y continúa sin saltar al vector.
+        let (mut cpu, mut bus) = setup(&[0x76, 0x3C]);
+        bus.interrupts.ie = 0x04;
+        bus.interrupts.if_reg = 0xE0;
+        cpu.step(&mut bus).unwrap();
+        assert!(cpu.halted);
+        assert!(!cpu.will_execute_instruction(&bus));
+        assert_eq!(cpu.step(&mut bus).unwrap(), HALT_IDLE_CYCLES);
+        bus.interrupts.if_reg |= 0x04;
+        cpu.step(&mut bus).unwrap();
+        assert_eq!(cpu.regs.a, 0x02);
         assert_eq!(cpu.regs.pc, PROG + 2);
     }
 }

@@ -11,12 +11,14 @@ use cpal as _;
 use minifb as _;
 use png as _;
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
 use gb_core::cartridge::header::{CartridgeHeader, CgbFlag};
+use gb_core::gameboy::TCYCLES_PER_FRAME;
 use gb_core::{GameBoy, GbError};
 
 /// Paleta de colores seleccionable desde línea de comandos.
@@ -124,7 +126,7 @@ fn run(cli: &Cli) -> Result<(), String> {
     };
 
     let expected_checksum = CartridgeHeader::compute_checksum(&rom_bytes);
-    let gb = GameBoy::new(rom_bytes, boot_rom, None)
+    let mut gb = GameBoy::new(rom_bytes, boot_rom, None)
         .map_err(|err| format!("ROM '{}' inválida: {err}", cli.rom.display()))?;
 
     let header = &gb.bus.cartridge.header;
@@ -135,8 +137,114 @@ fn run(cli: &Cli) -> Result<(), String> {
         );
     }
 
+    if cli.headless {
+        return run_headless(cli, &mut gb);
+    }
+
     print_header(cli, header, expected_checksum);
+    eprintln!("Aviso: la ventana llega en una fase posterior; usa --headless --frames N.");
     Ok(())
+}
+
+/// Ejecuta `--frames N` frames sin ventana, con `--doctor` y `--serial` opcionales.
+fn run_headless(cli: &Cli, gb: &mut GameBoy) -> Result<(), String> {
+    let frames = cli
+        .frames
+        .ok_or_else(|| "--headless requiere --frames N".to_string())?;
+
+    // Log de gameboy-doctor: a archivo con --doctor-out o a stdout.
+    let mut doctor: Option<Box<dyn Write>> = if cli.doctor {
+        gb.bus.fixed_ly = true;
+        Some(match &cli.doctor_out {
+            Some(path) => {
+                let file = File::create(path)
+                    .map_err(|err| format!("no se pudo crear '{}': {err}", path.display()))?;
+                Box::new(BufWriter::new(file))
+            }
+            None => Box::new(BufWriter::new(io::stdout())),
+        })
+    } else {
+        None
+    };
+
+    // Si el log de doctor va a stdout, la salida serie va a stderr para no mezclarlas.
+    let serial_to_stderr = cli.doctor && cli.doctor_out.is_none();
+
+    let mut result = Ok(());
+    'frames: for _ in 0..frames {
+        let mut cycles = 0;
+        while cycles < TCYCLES_PER_FRAME {
+            if let Some(out) = doctor.as_mut() {
+                if gb.cpu.will_execute_instruction(&gb.bus) {
+                    if let Err(err) = write_doctor_line(out, gb) {
+                        result = Err(format!("error escribiendo el log de doctor: {err}"));
+                        break 'frames;
+                    }
+                }
+            }
+            match gb.step() {
+                Ok(c) => cycles += c,
+                Err(err) => {
+                    result = Err(format!("emulación detenida: {err}"));
+                    break 'frames;
+                }
+            }
+        }
+        if cli.serial {
+            flush_serial(gb, serial_to_stderr)?;
+        }
+    }
+
+    if cli.serial {
+        flush_serial(gb, serial_to_stderr)?;
+    }
+    if let Some(out) = doctor.as_mut() {
+        out.flush()
+            .map_err(|err| format!("error escribiendo el log de doctor: {err}"))?;
+    }
+    result
+}
+
+/// Escribe el estado de la CPU en el formato de Game Boy Doctor.
+fn write_doctor_line(out: &mut dyn Write, gb: &GameBoy) -> io::Result<()> {
+    let r = &gb.cpu.regs;
+    let pc = r.pc;
+    let mem = |offset: u16| gb.bus.read8(pc.wrapping_add(offset));
+    writeln!(
+        out,
+        "A:{:02X} F:{:02X} B:{:02X} C:{:02X} D:{:02X} E:{:02X} H:{:02X} L:{:02X} SP:{:04X} PC:{:04X} PCMEM:{:02X},{:02X},{:02X},{:02X}",
+        r.a,
+        r.f(),
+        r.b,
+        r.c,
+        r.d,
+        r.e,
+        r.h,
+        r.l,
+        r.sp,
+        pc,
+        mem(0),
+        mem(1),
+        mem(2),
+        mem(3)
+    )
+}
+
+/// Vuelca los bytes recibidos por el puerto serie y vacía el buffer (sin liberar su memoria).
+fn flush_serial(gb: &mut GameBoy, to_stderr: bool) -> Result<(), String> {
+    let buffer = &mut gb.bus.serial.output_buffer;
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    let written = if to_stderr {
+        let mut err = io::stderr();
+        err.write_all(buffer).and_then(|()| err.flush())
+    } else {
+        let mut out = io::stdout();
+        out.write_all(buffer).and_then(|()| out.flush())
+    };
+    buffer.clear();
+    written.map_err(|err| format!("error escribiendo la salida serie: {err}"))
 }
 
 /// Imprime en español el resumen legible de la cabecera del cartucho.

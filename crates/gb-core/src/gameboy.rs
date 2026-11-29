@@ -4,7 +4,7 @@ use crate::apu::StereoSample;
 use crate::bus::Bus;
 use crate::cartridge::{Cartridge, Clock};
 use crate::cpu::Cpu;
-use crate::error::{GbError, GbResult};
+use crate::error::GbResult;
 use crate::joypad::JoypadButton;
 use crate::ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
@@ -33,7 +33,10 @@ impl GameBoy {
     ) -> GbResult<Self> {
         let cartridge = Cartridge::from_rom(rom_bytes, clock)?;
         let has_boot_rom = boot_rom.is_some();
-        let bus = Bus::new(cartridge, boot_rom);
+        let mut bus = Bus::new(cartridge, boot_rom);
+        // Sin PPU (hasta la Fase 4) LY devuelve siempre 0x90, como esperan
+        // los logs de referencia de gameboy-doctor.
+        bus.fixed_ly = true;
         let cpu = Cpu::new(has_boot_rom);
         Ok(Self { cpu, bus })
     }
@@ -41,15 +44,19 @@ impl GameBoy {
     /// Ejecuta una única instrucción de CPU (o atiende una interrupción) y avanza
     /// todos los periféricos del bus con los T-cycles consumidos.
     pub fn step(&mut self) -> GbResult<u32> {
-        let _ = (&mut self.cpu, &mut self.bus);
-        Err(GbError::NotImplemented("GameBoy::step"))
+        let cycles = self.cpu.step(&mut self.bus)?;
+        self.bus.tick(cycles);
+        Ok(cycles)
     }
 
     /// Ejecuta instrucciones hasta completar al menos un frame (70.224 T-cycles)
     /// y devuelve los T-cycles totales transcurridos en este frame.
     pub fn run_frame(&mut self) -> GbResult<u32> {
-        let _ = (&mut self.cpu, &mut self.bus);
-        Err(GbError::NotImplemented("GameBoy::run_frame"))
+        let mut cycles = 0;
+        while cycles < TCYCLES_PER_FRAME {
+            cycles += self.step()?;
+        }
+        Ok(cycles)
     }
 
     /// Devuelve el último framebuffer de 160x144 píxeles (índices de color DMG 0..=3).
