@@ -83,4 +83,75 @@ impl Registers {
         self.a = (val >> 8) as u8;
         self.f = (val as u8) & 0xF0;
     }
+
+    /// Lee el par de 16 bits `BC`.
+    #[must_use]
+    pub const fn bc(&self) -> u16 {
+        ((self.b as u16) << 8) | (self.c as u16)
+    }
+
+    /// Escribe el par de 16 bits `BC`.
+    pub fn set_bc(&mut self, val: u16) {
+        self.b = (val >> 8) as u8;
+        self.c = val as u8;
+    }
+
+    /// Lee el par de 16 bits `DE`.
+    #[must_use]
+    pub const fn de(&self) -> u16 {
+        ((self.d as u16) << 8) | (self.e as u16)
+    }
+
+    /// Escribe el par de 16 bits `DE`.
+    pub fn set_de(&mut self, val: u16) {
+        self.d = (val >> 8) as u8;
+        self.e = val as u8;
+    }
+
+    /// Lee el par de 16 bits `HL`.
+    #[must_use]
+    pub const fn hl(&self) -> u16 {
+        ((self.h as u16) << 8) | (self.l as u16)
+    }
+
+    /// Escribe el par de 16 bits `HL`.
+    pub fn set_hl(&mut self, val: u16) {
+        self.h = (val >> 8) as u8;
+        self.l = val as u8;
+    }
+
+    /// Devuelve `true` si el flag indicado por la máscara (`FLAG_Z`, `FLAG_N`...) está activo.
+    #[must_use]
+    pub const fn flag(&self, mask: u8) -> bool {
+        (self.f & mask) != 0
+    }
+
+    /// Activa o desactiva el flag indicado por la máscara.
+    pub fn set_flag(&mut self, mask: u8, on: bool) {
+        if on {
+            self.f |= mask;
+        } else {
+            self.f &= !mask;
+        }
+        // Garantía extra: el nibble bajo nunca puede quedar a 1.
+        self.f &= 0xF0;
+    }
+
+    /// Escribe los cuatro flags de una vez (forma cómoda para la ALU).
+    pub fn set_flags(&mut self, z: bool, n: bool, h: bool, c: bool) {
+        let mut f = 0;
+        if z {
+            f |= FLAG_Z;
+        }
+        if n {
+            f |= FLAG_N;
+        }
+        if h {
+            f |= FLAG_H;
+        }
+        if c {
+            f |= FLAG_C;
+        }
+        self.f = f;
+    }
 }
