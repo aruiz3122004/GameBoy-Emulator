@@ -2,7 +2,7 @@
 
 use crate::apu::Apu;
 use crate::cartridge::Cartridge;
-use crate::interrupts::Interrupts;
+use crate::interrupts::{Interrupt, Interrupts};
 use crate::joypad::Joypad;
 use crate::ppu::{Ppu, PpuMode, OAM_SIZE};
 use crate::serial::Serial;
@@ -154,6 +154,11 @@ impl Bus {
 
     /// Avanza todos los periféricos del bus y la copia OAM DMA `t_cycles` ciclos de reloj.
     pub fn tick(&mut self, t_cycles: u32) {
+        // El joypad no tiene reloj propio: si una línea seleccionada bajó de 1 a 0
+        // (pulsación o cambio de selección), se pide la interrupción aquí.
+        if self.joypad.take_interrupt() {
+            self.interrupts.request(Interrupt::Joypad);
+        }
         self.tick_oam_dma(t_cycles);
         self.timer.tick(t_cycles, &mut self.interrupts);
         self.ppu.tick(t_cycles, &mut self.interrupts);
@@ -192,12 +197,8 @@ impl Bus {
         match addr {
             0xFF00 => self.joypad.write(val),
             0xFF01..=0xFF02 => self.serial.write(addr, val),
-            0xFF04 => {
-                // Cualquier escritura en DIV (0xFF04) reinicia el contador interno a 0.
-                self.timer.write(addr, val);
-                self.timer.internal_counter = 0;
-            }
-            0xFF05..=0xFF07 => self.timer.write(addr, val),
+            // El propio Timer gestiona el reinicio de DIV y los glitches de TAC/TIMA.
+            0xFF04..=0xFF07 => self.timer.write(addr, val),
             0xFF0F => self.interrupts.if_reg = (val & 0x1F) | 0xE0,
             0xFF10..=0xFF26 | 0xFF30..=0xFF3F => self.apu.write(addr, val),
             0xFF40..=0xFF43 | 0xFF45 | 0xFF47..=0xFF4B => self.ppu.write_reg(addr, val),
@@ -395,5 +396,41 @@ mod tests {
         for i in 0..160u16 {
             assert_eq!(bus.read8(0xFE00 + i), (i as u8).wrapping_mul(3));
         }
+    }
+
+    #[test]
+    fn timer_interrupt_reaches_if_through_the_bus() {
+        let mut bus = dummy_bus(None);
+        bus.write8(0xFF04, 0x00); // DIV = 0
+        bus.write8(0xFF06, 0x00); // TMA = 0
+        bus.write8(0xFF05, 0xFF); // TIMA = 0xFF
+        bus.write8(0xFF07, 0x05); // enable + bit 3 (periodo 16 T-cycles)
+
+        // Primer flanco de bajada en el ciclo 16: TIMA desborda y queda a 0.
+        bus.tick(16);
+        assert_eq!(bus.read8(0xFF05), 0x00);
+        assert_eq!(bus.read8(0xFF0F) & 0x04, 0);
+
+        // 1 M-cycle después se recarga TMA y se pide la interrupción de Timer.
+        bus.tick(4);
+        assert_eq!(bus.read8(0xFF0F) & 0x04, 0x04);
+    }
+
+    #[test]
+    fn joypad_interrupt_is_requested_when_a_selected_button_is_pressed() {
+        let mut bus = dummy_bus(None);
+        bus.write8(0xFF00, 0x20); // P14=0: selecciona la línea de direcciones
+        bus.tick(4);
+        assert_eq!(bus.read8(0xFF0F) & 0x10, 0);
+
+        bus.joypad
+            .set_button(crate::joypad::JoypadButton::Left, true);
+        bus.tick(4);
+        assert_eq!(bus.read8(0xFF0F) & 0x10, 0x10);
+
+        // El flag del joypad se consume: un segundo tick no vuelve a pedirla.
+        bus.interrupts.if_reg = 0xE0;
+        bus.tick(4);
+        assert_eq!(bus.read8(0xFF0F) & 0x10, 0);
     }
 }
