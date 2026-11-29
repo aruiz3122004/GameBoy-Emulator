@@ -1,0 +1,9 @@
+[package]
+name = "gb-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Núcleo puro y determinista del emulador Game Boy (DMG) rustboy"
+
+# Librería pura: sin dependencias de runtime, ventana, audio ni SO (compatible con wasm32)
+[dependencies]

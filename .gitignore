@@ -1,0 +1,22 @@
+# Artefactos de compilación de Cargo y WASM
+/target/
+/crates/gb-web/pkg/
+**/*.rs.bk
+
+# ROMs, BIOS y partidas guardadas (nunca subir al repositorio)
+tests/roms/*
+!tests/roms/.gitkeep
+*.gb
+*.gbc
+*.sav
+*.rtc
+
+# Logs de depuración (Game Boy Doctor genera millones de líneas)
+*.log
+doctor*.txt
+
+# Sistema operativo / editores
+.DS_Store
+Thumbs.db
+
+/prompts/

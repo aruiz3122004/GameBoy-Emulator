@@ -1,0 +1,16 @@
+[package]
+name = "gb-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Frontend WebAssembly para el emulador rustboy"
+
+[lib]
+# cdylib genera el .wasm final; rlib permite ejecutar cargo check/clippy/test en nativo
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+gb-core = { path = "../gb-core" }
+wasm-bindgen = "0.2.130"
+js-sys = "0.3.107"
+web-sys = { version = "0.3.107", features = ["console"] }

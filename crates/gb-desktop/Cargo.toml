@@ -1,0 +1,13 @@
+[package]
+name = "gb-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Frontend de escritorio y CLI para el emulador rustboy"
+
+[dependencies]
+gb-core = { path = "../gb-core" }
+clap = { version = "4.6.10", features = ["derive"] }
+minifb = "0.29.0"
+cpal = "0.18.2"
+png = "0.18.1"
