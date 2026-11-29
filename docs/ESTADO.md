@@ -6,9 +6,10 @@
 - Fase 2a: CPU parte 1: registros, flags, ALU (`cpu/alu.rs`), 256 opcodes base por decodificación x/y/z, tabla de ciclos con rama tomada/no tomada, opcodes ilegales y estado inicial sin boot ROM.
 - Fase 2b: CPU parte 2: 256 opcodes `0xCB` (`cpu/cb.rs`), despacho de interrupciones (20 T-cycles), `GameBoy::step`/`run_frame`, puerto serie básico (`serial.rs`), `LY = 0x90` fijo temporal (`fixed_ly`) y flags CLI `--headless --frames N`, `--serial`, `--doctor` / `--doctor-out`.
 - Fase 3: Timer completo (`timer.rs`), Joypad (`joypad.rs`), interrupción de Timer y de Joypad integradas en el `Bus`; `02-interrupts`, `instr_timing` y `cpu_instrs` completo pasan.
+- Fase 4: PPU por scanline completa (`ppu.rs`: modos 0-3, línea OR de `STAT`, fondo, window con contador interno y sprites 8x8/8x16 con prioridades), `LY` real activo por defecto, ventana interactiva con `minifb`, controles, capturas PNG (`--screenshot` / `F12`) y limitador de 59,7275 FPS en `gb-desktop`; `dmg-acid2` coincide píxel a píxel (0/23.040 diferencias).
 
 ## Siguiente paso
-- Fase 4: PPU por scanline (LCDC/STAT/SCY/SCX/LY/LYC/BGP/OBP, fondo, window y sprites) y `dmg-acid2`; después ventana con `minifb`.
+- Siguiente fase según `SPEC.md`.
 
 ## Decisiones de diseño
 - Propiedad: `GameBoy` posee `Cpu` y `Bus`; `Bus` posee `Cartridge`, `Ppu`, `Apu`, `Timer`, `Joypad`, `Serial` e `Interrupts`.
@@ -22,7 +23,9 @@
 - Opcode ilegal: devuelve `GbError::IllegalOpcode` y deja PC en el opcode (CPU bloqueada, repite el error).
 - EI con retraso de una instrucción (DI lo cancela); RETI activa IME al instante; HALT con IME=0 e interrupción pendiente activa el HALT bug.
 - STOP mínimo: consume el byte extra y actúa como NOP (no reinicia DIV ni apaga LCD; comportamiento real no verificado).
-- `Bus::fixed_ly`: `GameBoy::new` lo activa a `true` hasta que exista la PPU (y `--doctor` lo fuerza) para que `LY` (`0xFF44`) devuelva `0x90`.
+- `Bus::fixed_ly`: desactivado por defecto desde la Fase 4 (la PPU gobierna `LY`); `--doctor` lo fuerza a `true` para mantener `0x90` en `gameboy-doctor`.
+- `Ppu`: renderizado por scanline al finalizar Modo 3 (ciclo 252); `STAT` usa señal OR combinada con detección de flanco de subida; el contador interno del window solo avanza en líneas donde el window llega a dibujarse; el pipeline de sprites selecciona hasta 10 entradas en orden OAM (incluidas `X=0`), resuelve prioridad por menor `X` y menor índice OAM sobre píxeles opacos, y compara después contra el índice crudo de fondo/window.
+- `gb-desktop`: limitador híbrido (`sleep` + `spin_loop`) a `70.224 / 4.194.304` s (59,7275 FPS), desactivable manteniendo `Tab` (turbo).
 - `--doctor`: usa `Cpu::will_execute_instruction` para emitir línea con `BufWriter` solo antes de instrucciones reales (no durante espera en `HALT` ni despacho de interrupciones).
 - `Serial`: transferencia mínima con reloj interno (4096 T-cycles) acumulando bytes en `output_buffer` para `--serial`.
 - `Timer`: el contador interno sube 1 por T-cycle y TIMA sube en el flanco de bajada de `(TAC.bit2 AND bit seleccionado)`; escribir DIV o TAC puede provocar un incremento extra y escribir TIMA durante la recarga la cancela. El arranque post-boot deja `DIV = 0xAB` (`internal_counter = 0xAB00`).
@@ -31,13 +34,14 @@
 - `Bus::tick` consume el flag del joypad y pide `Interrupt::Joypad`; así el `Joypad` no necesita conocer `Interrupts`.
 
 ## Tests
-- Pasan: 53 tests unitarios en `gb-core` (40 previos + 6 de `timer` + 5 de `joypad` + 2 de integración Timer/Joypad en `bus`), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` y build `wasm32-unknown-unknown`.
+- Pasan: 58 tests unitarios en `gb-core` (53 previos + 5 de `ppu`), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` y build `wasm32-unknown-unknown`.
+- Verificado con `--headless --screenshot`: `dmg-acid2` coincide al 100 % con `reference-dmg.png` (23.040/23.040 píxeles idénticos).
 - Verificado con `--headless --serial`: `02-interrupts` → "Passed"; `instr_timing` → "Passed"; `cpu_instrs` combinada → "Passed all tests" (01..=11 ok).
 - Validación previa reportada: ROMs individuales `01` y `03`..=`11` con "Passed" y coincidencia con `gameboy-doctor`.
 - Fallan: ninguno.
 
 ## Pendientes
-- Fase 4: PPU por scanline, registros LCD, fondo, window, sprites y `dmg-acid2`; luego ventana `minifb`, input y limitador de FPS.
-- Implementar desensamblador (`cpu/disasm.rs`) y `--trace` / `--screenshot`.
+- Implementar desensamblador (`cpu/disasm.rs`) y `--trace`.
 - Implementar `Mbc2`, `Mbc3` (con RTC) y `Mbc5`, y guardado automático `.sav` en el bucle del frontend.
-- Descargar suites de Mooneye y `dmg-acid2` en `tests/roms/` cuando correspondan sus fases.
+- Implementar APU (`apu/`) y salida de audio con `cpal`.
+- Descargar suites de Mooneye en `tests/roms/` cuando correspondan sus fases.

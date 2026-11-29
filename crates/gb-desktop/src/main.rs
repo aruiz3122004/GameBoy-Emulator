@@ -6,20 +6,41 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-// Dependencias de ventana, audio e imagen reservadas para las fases gráficas y de sonido.
+// Dependencia de audio reservada para la fase de sonido (APU).
 use cpal as _;
-use minifb as _;
-use png as _;
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use gb_core::cartridge::header::{CartridgeHeader, CgbFlag};
-use gb_core::gameboy::TCYCLES_PER_FRAME;
+use gb_core::gameboy::{CLOCK_SPEED_HZ, TCYCLES_PER_FRAME};
+use gb_core::joypad::JoypadButton;
+use gb_core::ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use gb_core::{GameBoy, GbError};
+use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
+use png::{BitDepth, ColorType, Encoder};
+
+/// Duración exacta de un frame DMG: 70.224 / 4.194.304 s ≈ 16,742706 ms (59,7275 FPS).
+const FRAME_DURATION_NANOS: u64 =
+    (TCYCLES_PER_FRAME as u64 * 1_000_000_000) / (CLOCK_SPEED_HZ as u64);
+const FRAME_DURATION: Duration = Duration::from_nanos(FRAME_DURATION_NANOS);
+
+/// Margen para absorber la granularidad de `thread::sleep` en Windows antes del ajuste fino.
+const SLEEP_SPIN_MARGIN: Duration = Duration::from_millis(2);
+
+/// Intervalo de refresco del contador de FPS en la barra de título.
+const TITLE_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Paleta verde clásica inspirada en la pantalla LCD de Game Boy.
+const PALETTE_GREEN: [u32; 4] = [0x00E0_F8D0, 0x0088_C070, 0x0034_6856, 0x0008_1820];
+
+/// Paleta en escala de grises uniforme (coincide con referencias estándar como `dmg-acid2`).
+const PALETTE_GRAY: [u32; 4] = [0x00FF_FFFF, 0x00AA_AAAA, 0x0055_5555, 0x0000_0000];
 
 /// Paleta de colores seleccionable desde línea de comandos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -28,6 +49,17 @@ pub enum PaletteChoice {
     Green,
     /// Escala de grises neutra de alto contraste.
     Gray,
+}
+
+impl PaletteChoice {
+    /// Devuelve la tabla de 4 colores `0x00RRGGBB` para `minifb` y capturas PNG.
+    #[must_use]
+    pub const fn colors(self) -> [u32; 4] {
+        match self {
+            Self::Green => PALETTE_GREEN,
+            Self::Gray => PALETTE_GRAY,
+        }
+    }
 }
 
 /// Argumentos de línea de comandos del emulador `rustboy`.
@@ -104,7 +136,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Carga la ROM, inicializa `GameBoy` y muestra los metadatos de la cabecera.
+/// Carga la ROM, inicializa `GameBoy` y lanza el modo headless o la ventana interactiva.
 fn run(cli: &Cli) -> Result<(), String> {
     let rom_bytes = fs::read(&cli.rom)
         .map_err(|err| format!("no se pudo leer la ROM '{}': {err}", cli.rom.display()))?;
@@ -126,7 +158,7 @@ fn run(cli: &Cli) -> Result<(), String> {
     };
 
     let expected_checksum = CartridgeHeader::compute_checksum(&rom_bytes);
-    let mut gb = GameBoy::new(rom_bytes, boot_rom, None)
+    let mut gb = GameBoy::new(rom_bytes.clone(), boot_rom, None)
         .map_err(|err| format!("ROM '{}' inválida: {err}", cli.rom.display()))?;
 
     let header = &gb.bus.cartridge.header;
@@ -142,53 +174,59 @@ fn run(cli: &Cli) -> Result<(), String> {
     }
 
     print_header(cli, header, expected_checksum);
-    eprintln!("Aviso: la ventana llega en una fase posterior; usa --headless --frames N.");
+    run_window(cli, &mut gb, &rom_bytes, boot_rom)
+}
+
+/// Abre el archivo o salida estándar para `gameboy-doctor` cuando `--doctor` está activo.
+fn open_doctor_writer(cli: &Cli, gb: &mut GameBoy) -> Result<Option<Box<dyn Write>>, String> {
+    if !cli.doctor {
+        return Ok(None);
+    }
+    gb.bus.fixed_ly = true;
+    let writer: Box<dyn Write> = match &cli.doctor_out {
+        Some(path) => {
+            let file = File::create(path)
+                .map_err(|err| format!("no se pudo crear '{}': {err}", path.display()))?;
+            Box::new(BufWriter::new(file))
+        }
+        None => Box::new(BufWriter::new(io::stdout())),
+    };
+    Ok(Some(writer))
+}
+
+/// Ejecuta exactamente un frame (al menos `70.224` T-cycles) registrando `doctor` si procede.
+fn step_one_frame(gb: &mut GameBoy, doctor: &mut Option<Box<dyn Write>>) -> Result<(), String> {
+    let mut cycles = 0;
+    while cycles < TCYCLES_PER_FRAME {
+        if let Some(out) = doctor.as_mut() {
+            if gb.cpu.will_execute_instruction(&gb.bus) {
+                write_doctor_line(out, gb)
+                    .map_err(|err| format!("error escribiendo el log de doctor: {err}"))?;
+            }
+        }
+        let step_cycles = gb
+            .step()
+            .map_err(|err| format!("emulación detenida: {err}"))?;
+        cycles += step_cycles;
+    }
     Ok(())
 }
 
-/// Ejecuta `--frames N` frames sin ventana, con `--doctor` y `--serial` opcionales.
+/// Ejecuta `--frames N` frames sin ventana, con `--doctor`, `--serial` y `--screenshot` opcionales.
 fn run_headless(cli: &Cli, gb: &mut GameBoy) -> Result<(), String> {
     let frames = cli
         .frames
         .ok_or_else(|| "--headless requiere --frames N".to_string())?;
 
-    // Log de gameboy-doctor: a archivo con --doctor-out o a stdout.
-    let mut doctor: Option<Box<dyn Write>> = if cli.doctor {
-        gb.bus.fixed_ly = true;
-        Some(match &cli.doctor_out {
-            Some(path) => {
-                let file = File::create(path)
-                    .map_err(|err| format!("no se pudo crear '{}': {err}", path.display()))?;
-                Box::new(BufWriter::new(file))
-            }
-            None => Box::new(BufWriter::new(io::stdout())),
-        })
-    } else {
-        None
-    };
-
+    let mut doctor = open_doctor_writer(cli, gb)?;
     // Si el log de doctor va a stdout, la salida serie va a stderr para no mezclarlas.
     let serial_to_stderr = cli.doctor && cli.doctor_out.is_none();
 
     let mut result = Ok(());
-    'frames: for _ in 0..frames {
-        let mut cycles = 0;
-        while cycles < TCYCLES_PER_FRAME {
-            if let Some(out) = doctor.as_mut() {
-                if gb.cpu.will_execute_instruction(&gb.bus) {
-                    if let Err(err) = write_doctor_line(out, gb) {
-                        result = Err(format!("error escribiendo el log de doctor: {err}"));
-                        break 'frames;
-                    }
-                }
-            }
-            match gb.step() {
-                Ok(c) => cycles += c,
-                Err(err) => {
-                    result = Err(format!("emulación detenida: {err}"));
-                    break 'frames;
-                }
-            }
+    for _ in 0..frames {
+        if let Err(err) = step_one_frame(gb, &mut doctor) {
+            result = Err(err);
+            break;
         }
         if cli.serial {
             flush_serial(gb, serial_to_stderr)?;
@@ -202,7 +240,237 @@ fn run_headless(cli: &Cli, gb: &mut GameBoy) -> Result<(), String> {
         out.flush()
             .map_err(|err| format!("error escribiendo el log de doctor: {err}"))?;
     }
+    if let Some(path) = &cli.screenshot {
+        save_screenshot_png(path, gb.framebuffer(), cli.palette)?;
+    }
     result
+}
+
+/// Bucle principal interactivo con ventana `minifb`, entrada de teclado y limitador a 59,7275 FPS.
+fn run_window(
+    cli: &Cli,
+    gb: &mut GameBoy,
+    rom_bytes: &[u8],
+    boot_rom: Option<[u8; 256]>,
+) -> Result<(), String> {
+    let game_title = resolve_game_title(cli, gb);
+    let win_width = SCREEN_WIDTH * (cli.scale as usize);
+    let win_height = SCREEN_HEIGHT * (cli.scale as usize);
+
+    let options = WindowOptions {
+        resize: true,
+        scale_mode: ScaleMode::AspectRatioStretch,
+        ..WindowOptions::default()
+    };
+
+    let initial_title = format!("rustboy - {game_title} | 0.0 FPS");
+    let mut window = Window::new(&initial_title, win_width, win_height, options)
+        .map_err(|err| format!("no se pudo abrir la ventana gráfica: {err}"))?;
+    // Desactivamos el limitador entero interno de minifb para gobernar exactamente 59,7275 FPS.
+    window.set_target_fps(0);
+
+    let mut doctor = open_doctor_writer(cli, gb)?;
+    let serial_to_stderr = cli.doctor && cli.doctor_out.is_none();
+
+    let mut rgb_buffer = [0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+    render_to_rgb32(gb.framebuffer(), cli.palette, &mut rgb_buffer);
+
+    let mut paused = false;
+    let mut screenshot_index: u32 = 1;
+    let mut next_deadline = Instant::now() + FRAME_DURATION;
+    let mut fps_timer = Instant::now();
+    let mut fps_frames: u32 = 0;
+
+    while window.is_open() && !window.is_key_down(Key::Escape) {
+        // Tecla P: alternar pausa.
+        if window.is_key_pressed(Key::P, KeyRepeat::No) {
+            paused = !paused;
+            if paused {
+                window.set_title(&format!("rustboy - {game_title} | [PAUSA]"));
+            } else {
+                next_deadline = Instant::now() + FRAME_DURATION;
+                fps_timer = Instant::now();
+                fps_frames = 0;
+            }
+        }
+
+        // Tecla R: reinicio en caliente conservando la RAM externa del cartucho.
+        if window.is_key_pressed(Key::R, KeyRepeat::No) {
+            let saved_ram = std::mem::take(&mut gb.bus.cartridge.ram);
+            let ram_dirty = gb.bus.cartridge.ram_dirty;
+            let mut reset_gb = GameBoy::new(rom_bytes.to_vec(), boot_rom, None)
+                .map_err(|err| format!("error al reiniciar la ROM: {err}"))?;
+            if reset_gb.bus.cartridge.ram.len() == saved_ram.len() {
+                reset_gb.bus.cartridge.ram = saved_ram;
+                reset_gb.bus.cartridge.ram_dirty = ram_dirty;
+            }
+            if cli.doctor {
+                reset_gb.bus.fixed_ly = true;
+            }
+            *gb = reset_gb;
+            render_to_rgb32(gb.framebuffer(), cli.palette, &mut rgb_buffer);
+            next_deadline = Instant::now() + FRAME_DURATION;
+        }
+
+        // Tecla F12: guardar captura PNG numerada sin detener la partida.
+        if window.is_key_pressed(Key::F12, KeyRepeat::No) {
+            let path = next_screenshot_path(&mut screenshot_index);
+            match save_screenshot_png(&path, gb.framebuffer(), cli.palette) {
+                Ok(()) => eprintln!("Captura guardada en '{}'", path.display()),
+                Err(err) => eprintln!("Aviso: {err}"),
+            }
+        }
+
+        let turbo = window.is_key_down(Key::Tab);
+        update_joypad_from_window(&window, gb);
+
+        if !paused {
+            step_one_frame(gb, &mut doctor)?;
+            if cli.serial {
+                flush_serial(gb, serial_to_stderr)?;
+            }
+            render_to_rgb32(gb.framebuffer(), cli.palette, &mut rgb_buffer);
+            fps_frames += 1;
+        }
+
+        window
+            .update_with_buffer(&rgb_buffer, SCREEN_WIDTH, SCREEN_HEIGHT)
+            .map_err(|err| format!("error al actualizar la ventana: {err}"))?;
+
+        if !paused {
+            let elapsed = fps_timer.elapsed();
+            if elapsed >= TITLE_UPDATE_INTERVAL {
+                let fps = f64::from(fps_frames) / elapsed.as_secs_f64();
+                let suffix = if turbo { " [TURBO]" } else { "" };
+                window.set_title(&format!("rustboy - {game_title} | {fps:.1} FPS{suffix}"));
+                fps_timer = Instant::now();
+                fps_frames = 0;
+            }
+        }
+
+        // Limitador de velocidad: 59,7275 FPS normales, sin límite con Tab, reposo ligero en pausa.
+        if paused {
+            thread::sleep(Duration::from_millis(16));
+            next_deadline = Instant::now() + FRAME_DURATION;
+        } else if turbo {
+            next_deadline = Instant::now() + FRAME_DURATION;
+        } else {
+            pace_frame(&mut next_deadline);
+        }
+    }
+
+    if let Some(out) = doctor.as_mut() {
+        out.flush()
+            .map_err(|err| format!("error escribiendo el log de doctor: {err}"))?;
+    }
+    if let Some(path) = &cli.screenshot {
+        save_screenshot_png(path, gb.framebuffer(), cli.palette)?;
+    }
+    Ok(())
+}
+
+/// Espera hasta `next_deadline` combinando `sleep` y espera activa corta para clavar 59,7275 FPS.
+fn pace_frame(next_deadline: &mut Instant) {
+    let now = Instant::now();
+    if *next_deadline > now {
+        let remaining = *next_deadline - now;
+        if remaining > SLEEP_SPIN_MARGIN {
+            thread::sleep(remaining - SLEEP_SPIN_MARGIN);
+        }
+        while Instant::now() < *next_deadline {
+            std::hint::spin_loop();
+        }
+    }
+    *next_deadline += FRAME_DURATION;
+
+    // Si el proceso estuvo bloqueado (p. ej. arrastrando la ventana), evita ráfagas al soltar.
+    let after = Instant::now();
+    if after > *next_deadline + FRAME_DURATION * 4 {
+        *next_deadline = after + FRAME_DURATION;
+    }
+}
+
+/// Sincroniza el estado de las teclas de `minifb` con los 8 botones del `Joypad`.
+fn update_joypad_from_window(window: &Window, gb: &mut GameBoy) {
+    gb.set_button(JoypadButton::Right, window.is_key_down(Key::Right));
+    gb.set_button(JoypadButton::Left, window.is_key_down(Key::Left));
+    gb.set_button(JoypadButton::Up, window.is_key_down(Key::Up));
+    gb.set_button(JoypadButton::Down, window.is_key_down(Key::Down));
+    gb.set_button(JoypadButton::A, window.is_key_down(Key::Z));
+    gb.set_button(JoypadButton::B, window.is_key_down(Key::X));
+    gb.set_button(JoypadButton::Start, window.is_key_down(Key::Enter));
+    gb.set_button(
+        JoypadButton::Select,
+        window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift),
+    );
+}
+
+/// Convierte los índices `0..=3` del framebuffer al formato `0x00RRGGBB` de `minifb`.
+fn render_to_rgb32(
+    fb: &[u8; SCREEN_WIDTH * SCREEN_HEIGHT],
+    palette: PaletteChoice,
+    out: &mut [u32; SCREEN_WIDTH * SCREEN_HEIGHT],
+) {
+    let colors = palette.colors();
+    for (dst, &shade) in out.iter_mut().zip(fb.iter()) {
+        *dst = colors[usize::from(shade & 0x03)];
+    }
+}
+
+/// Guarda el framebuffer actual de 160x144 píxeles como imagen PNG RGB de 24 bits.
+fn save_screenshot_png(
+    path: &Path,
+    fb: &[u8; SCREEN_WIDTH * SCREEN_HEIGHT],
+    palette: PaletteChoice,
+) -> Result<(), String> {
+    let colors = palette.colors();
+    let mut rgb_bytes = [0u8; SCREEN_WIDTH * SCREEN_HEIGHT * 3];
+    for (i, &shade) in fb.iter().enumerate() {
+        let color = colors[usize::from(shade & 0x03)];
+        let base = i * 3;
+        rgb_bytes[base] = ((color >> 16) & 0xFF) as u8;
+        rgb_bytes[base + 1] = ((color >> 8) & 0xFF) as u8;
+        rgb_bytes[base + 2] = (color & 0xFF) as u8;
+    }
+
+    let file = File::create(path)
+        .map_err(|err| format!("no se pudo crear la captura '{}': {err}", path.display()))?;
+    let writer = BufWriter::new(file);
+
+    let mut encoder = Encoder::new(writer, SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32);
+    encoder.set_color(ColorType::Rgb);
+    encoder.set_depth(BitDepth::Eight);
+
+    let mut png_writer = encoder
+        .write_header()
+        .map_err(|err| format!("error escribiendo cabecera PNG '{}': {err}", path.display()))?;
+    png_writer
+        .write_image_data(&rgb_bytes)
+        .map_err(|err| format!("error guardando datos PNG '{}': {err}", path.display()))
+}
+
+/// Genera un nombre `screenshot_NNN.png` libre en el directorio actual para la tecla F12.
+fn next_screenshot_path(counter: &mut u32) -> PathBuf {
+    loop {
+        let candidate = PathBuf::from(format!("screenshot_{:03}.png", *counter));
+        *counter = counter.saturating_add(1);
+        if !candidate.exists() || *counter == u32::MAX {
+            return candidate;
+        }
+    }
+}
+
+/// Obtiene un nombre legible del juego usando el título de la cabecera o el nombre del archivo.
+fn resolve_game_title(cli: &Cli, gb: &GameBoy) -> String {
+    let header_title = gb.bus.cartridge.header.title.trim();
+    if !header_title.is_empty() {
+        return header_title.to_string();
+    }
+    cli.rom
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("ROM")
+        .to_string()
 }
 
 /// Escribe el estado de la CPU en el formato de Game Boy Doctor.
@@ -292,4 +560,71 @@ fn print_header(cli: &Cli, header: &CartridgeHeader, expected_checksum: u8) {
         "Checksum  : 0x{:02X} ({checksum_status})",
         header.header_checksum
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use png::{Decoder, Transformations};
+
+    #[test]
+    fn dmg_acid2_matches_reference_png_pixel_for_pixel() {
+        let workspace_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let rom_path = workspace_dir.join("tests/roms/dmg-acid2/dmg-acid2.gb");
+        let ref_path = workspace_dir.join("tests/roms/dmg-acid2/reference-dmg.png");
+
+        let rom_bytes = fs::read(&rom_path).expect("debe existir dmg-acid2.gb en tests/roms");
+        let mut gb = GameBoy::new(rom_bytes, None, None).expect("ROM dmg-acid2 válida");
+
+        for _ in 0..30 {
+            gb.run_frame().expect("ejecución de frame sin errores");
+        }
+
+        let mut actual_rgb = [0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+        render_to_rgb32(gb.framebuffer(), PaletteChoice::Gray, &mut actual_rgb);
+
+        let ref_file = File::open(&ref_path).expect("debe existir reference-dmg.png");
+        let mut decoder = Decoder::new(io::BufReader::new(ref_file));
+        decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
+        let mut reader = decoder.read_info().expect("cabecera PNG válida");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("tamaño PNG conocido")];
+        let info = reader.next_frame(&mut buf).expect("datos PNG válidos");
+
+        assert_eq!(info.width as usize, SCREEN_WIDTH);
+        assert_eq!(info.height as usize, SCREEN_HEIGHT);
+
+        let bytes = &buf[..info.buffer_size()];
+        for (i, &actual) in actual_rgb.iter().enumerate() {
+            let expected = match info.color_type {
+                ColorType::Rgb => {
+                    let b = i * 3;
+                    (u32::from(bytes[b]) << 16)
+                        | (u32::from(bytes[b + 1]) << 8)
+                        | u32::from(bytes[b + 2])
+                }
+                ColorType::Rgba => {
+                    let b = i * 4;
+                    (u32::from(bytes[b]) << 16)
+                        | (u32::from(bytes[b + 1]) << 8)
+                        | u32::from(bytes[b + 2])
+                }
+                ColorType::Grayscale => {
+                    let g = u32::from(bytes[i]);
+                    (g << 16) | (g << 8) | g
+                }
+                ColorType::GrayscaleAlpha => {
+                    let g = u32::from(bytes[i * 2]);
+                    (g << 16) | (g << 8) | g
+                }
+                ColorType::Indexed => unreachable!("EXPAND convierte Indexed a RGB"),
+            };
+            assert_eq!(
+                actual,
+                expected,
+                "diferencia en píxel ({}, {})",
+                i % SCREEN_WIDTH,
+                i / SCREEN_WIDTH
+            );
+        }
+    }
 }

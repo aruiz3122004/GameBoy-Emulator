@@ -33,10 +33,7 @@ impl GameBoy {
     ) -> GbResult<Self> {
         let cartridge = Cartridge::from_rom(rom_bytes, clock)?;
         let has_boot_rom = boot_rom.is_some();
-        let mut bus = Bus::new(cartridge, boot_rom);
-        // Sin PPU (hasta la Fase 4) LY devuelve siempre 0x90, como esperan
-        // los logs de referencia de gameboy-doctor.
-        bus.fixed_ly = true;
+        let bus = Bus::new(cartridge, boot_rom);
         let cpu = Cpu::new(has_boot_rom);
         Ok(Self { cpu, bus })
     }

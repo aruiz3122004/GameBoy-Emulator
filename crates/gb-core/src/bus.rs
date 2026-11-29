@@ -48,9 +48,13 @@ impl Bus {
     #[must_use]
     pub fn new(cartridge: Cartridge, boot_rom: Option<[u8; 256]>) -> Self {
         let boot_rom_enabled = boot_rom.is_some();
+        let mut ppu = Ppu::new();
+        if boot_rom_enabled {
+            ppu.write_reg(0xFF40, 0x00);
+        }
         Self {
             cartridge,
-            ppu: Ppu::new(),
+            ppu,
             apu: Apu::new(),
             timer: Timer::new(),
             joypad: Joypad::new(),
@@ -201,7 +205,12 @@ impl Bus {
             0xFF04..=0xFF07 => self.timer.write(addr, val),
             0xFF0F => self.interrupts.if_reg = (val & 0x1F) | 0xE0,
             0xFF10..=0xFF26 | 0xFF30..=0xFF3F => self.apu.write(addr, val),
-            0xFF40..=0xFF43 | 0xFF45 | 0xFF47..=0xFF4B => self.ppu.write_reg(addr, val),
+            0xFF40..=0xFF43 | 0xFF45 | 0xFF47..=0xFF4B => {
+                self.ppu.write_reg(addr, val);
+                if self.ppu.take_stat_interrupt() {
+                    self.interrupts.request(Interrupt::LcdStat);
+                }
+            }
             // LY (0xFF44) es estrictamente de solo lectura.
             0xFF44 => {}
             // Inicia transferencia OAM DMA de 160 bytes desde XX00 a FE00 en 160 M-cycles.

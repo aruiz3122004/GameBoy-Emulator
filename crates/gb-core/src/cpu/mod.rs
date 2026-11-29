@@ -107,6 +107,7 @@ impl Cpu {
         if let Some(interrupt) = bus.interrupts.highest_pending() {
             self.ime = false;
             self.ei_pending = false;
+            self.halt_bug = false;
             bus.interrupts.if_reg &= !interrupt.mask();
             let pc = self.regs.pc;
             self.push16(bus, pc);
@@ -414,5 +415,26 @@ mod tests {
         cpu.step(&mut bus).unwrap();
         assert_eq!(cpu.regs.a, 0x02);
         assert_eq!(cpu.regs.pc, PROG + 2);
+    }
+
+    #[test]
+    fn ei_then_halt_with_pending_interrupt_clears_halt_bug_on_dispatch() {
+        // EI ; HALT con interrupción de Timer ya pendiente: al saltar a 0x0050 no debe
+        // repetir la primera instrucción del vector (no hereda el halt_bug).
+        let (mut cpu, mut bus) = setup(&[0xFB, 0x76, 0x00]);
+        bus.cartridge.rom[0x0050] = 0x3C; // INC A
+        bus.cartridge.rom[0x0051] = 0xD9; // RETI
+        bus.interrupts.ie = 0x04;
+        bus.interrupts.if_reg = 0xE4;
+        cpu.regs.a = 0;
+
+        cpu.step(&mut bus).unwrap(); // EI
+        cpu.step(&mut bus).unwrap(); // HALT (activa IME al final y deja halt_bug)
+        assert_eq!(cpu.step(&mut bus).unwrap(), 20); // Despacho a 0x0050
+        assert_eq!(cpu.regs.pc, 0x0050);
+
+        cpu.step(&mut bus).unwrap(); // INC A en 0x0050: solo una vez
+        assert_eq!(cpu.regs.a, 1);
+        assert_eq!(cpu.regs.pc, 0x0051);
     }
 }
