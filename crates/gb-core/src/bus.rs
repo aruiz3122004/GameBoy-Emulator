@@ -4,7 +4,7 @@ use crate::apu::Apu;
 use crate::cartridge::Cartridge;
 use crate::interrupts::Interrupts;
 use crate::joypad::Joypad;
-use crate::ppu::Ppu;
+use crate::ppu::{Ppu, PpuMode, OAM_SIZE};
 use crate::serial::Serial;
 use crate::timer::Timer;
 
@@ -30,6 +30,15 @@ pub struct Bus {
     pub hram: [u8; HRAM_SIZE],
     pub boot_rom: Option<[u8; 256]>,
     pub boot_rom_enabled: bool,
+    /// Activa el bloqueo de VRAM (modo 3) y OAM (modos 2 y 3); desactivado hasta la Fase 7.
+    pub ppu_memory_lock: bool,
+    /// Último valor escrito en el registro OAM DMA (`0xFF46`).
+    pub dma_reg: u8,
+    /// Indica si hay una transferencia OAM DMA en curso (160 M-cycles = 640 T-cycles).
+    pub dma_active: bool,
+    dma_source_high: u8,
+    dma_byte_index: u8,
+    dma_cycles_accum: u32,
 }
 
 impl Bus {
@@ -49,26 +58,333 @@ impl Bus {
             hram: [0; HRAM_SIZE],
             boot_rom,
             boot_rom_enabled,
+            ppu_memory_lock: false,
+            dma_reg: 0xFF,
+            dma_active: false,
+            dma_source_high: 0,
+            dma_byte_index: 0,
+            dma_cycles_accum: 0,
         }
     }
 
     /// Lee un byte del mapa de memoria de 16 bits.
     #[must_use]
     pub fn read8(&self, addr: u16) -> u8 {
-        let _ = addr;
-        0xFF
+        match addr {
+            // Boot ROM (primeros 256 bytes mientras esté activa) o banco 0 de la ROM.
+            0x0000..=0x00FF => {
+                if self.boot_rom_enabled {
+                    if let Some(boot) = &self.boot_rom {
+                        return boot[usize::from(addr)];
+                    }
+                }
+                self.cartridge.read(addr)
+            }
+            // Resto del banco 0 y banco conmutable N de la ROM del cartucho.
+            0x0100..=0x7FFF => self.cartridge.read(addr),
+            // Video RAM (8 KiB): bloqueada durante el modo 3 si `ppu_memory_lock` está activo.
+            0x8000..=0x9FFF => {
+                if self.is_vram_locked() {
+                    0xFF
+                } else {
+                    self.ppu.vram[usize::from(addr - 0x8000)]
+                }
+            }
+            // RAM externa del cartucho (8 KiB de ventana).
+            0xA000..=0xBFFF => self.cartridge.read(addr),
+            // Work RAM interna (8 KiB).
+            0xC000..=0xDFFF => self.wram[usize::from(addr - 0xC000)],
+            // Echo RAM: espejo directo de 0xC000..=0xDDFF.
+            0xE000..=0xFDFF => self.wram[usize::from(addr - 0xE000)],
+            // OAM (160 bytes): bloqueada durante OAM DMA o en modos 2/3 con flag activo.
+            0xFE00..=0xFE9F => {
+                if self.is_oam_locked() {
+                    0xFF
+                } else {
+                    self.ppu.oam[usize::from(addr - 0xFE00)]
+                }
+            }
+            // Región prohibida/no usable en DMG: devuelve 0xFF.
+            0xFEA0..=0xFEFF => 0xFF,
+            // Registros de E/S mapeados en 0xFF00..=0xFF7F.
+            0xFF00..=0xFF7F => self.read_io(addr),
+            // High RAM interna rápida (127 bytes).
+            0xFF80..=0xFFFE => self.hram[usize::from(addr - 0xFF80)],
+            // Registro maestro de habilitación de interrupciones IE.
+            0xFFFF => self.interrupts.ie,
+        }
     }
 
     /// Escribe un byte en el mapa de memoria de 16 bits.
     pub fn write8(&mut self, addr: u16, val: u8) {
-        let _ = (addr, val);
+        match addr {
+            // Registros de control del MBC en el área de ROM.
+            0x0000..=0x7FFF => self.cartridge.write(addr, val),
+            // Video RAM.
+            0x8000..=0x9FFF => {
+                if !self.is_vram_locked() {
+                    self.ppu.vram[usize::from(addr - 0x8000)] = val;
+                }
+            }
+            // RAM externa del cartucho.
+            0xA000..=0xBFFF => self.cartridge.write(addr, val),
+            // Work RAM interna.
+            0xC000..=0xDFFF => self.wram[usize::from(addr - 0xC000)] = val,
+            // Echo RAM: escribe en la misma WRAM subyacente (0xC000..=0xDDFF).
+            0xE000..=0xFDFF => self.wram[usize::from(addr - 0xE000)] = val,
+            // OAM (160 bytes).
+            0xFE00..=0xFE9F => {
+                if !self.is_oam_locked() {
+                    self.ppu.oam[usize::from(addr - 0xFE00)] = val;
+                }
+            }
+            // Región no usable: escrituras ignoradas.
+            0xFEA0..=0xFEFF => {}
+            // Registros de E/S.
+            0xFF00..=0xFF7F => self.write_io(addr, val),
+            // High RAM.
+            0xFF80..=0xFFFE => self.hram[usize::from(addr - 0xFF80)] = val,
+            // Registro IE.
+            0xFFFF => self.interrupts.ie = val,
+        }
     }
 
-    /// Avanza todos los periféricos del bus `t_cycles` ciclos de reloj.
+    /// Avanza todos los periféricos del bus y la copia OAM DMA `t_cycles` ciclos de reloj.
     pub fn tick(&mut self, t_cycles: u32) {
+        self.tick_oam_dma(t_cycles);
         self.timer.tick(t_cycles, &mut self.interrupts);
         self.ppu.tick(t_cycles, &mut self.interrupts);
         self.apu.tick(t_cycles);
         self.serial.tick(t_cycles, &mut self.interrupts);
+    }
+
+    /// Lee un registro de E/S (`0xFF00..=0xFF7F`) respetando bits fijos a 1 y no mapeados (`0xFF`).
+    fn read_io(&self, addr: u16) -> u8 {
+        match addr {
+            0xFF00 => self.joypad.read(),
+            0xFF01..=0xFF02 => self.serial.read(addr),
+            0xFF04..=0xFF07 => self.timer.read(addr),
+            // IF: los bits superiores 5-7 siempre leen 1 en hardware DMG.
+            0xFF0F => self.interrupts.if_reg | 0xE0,
+            0xFF10..=0xFF26 | 0xFF30..=0xFF3F => self.apu.read(addr),
+            0xFF40 | 0xFF42 | 0xFF43 | 0xFF45 | 0xFF47..=0xFF4B => self.ppu.read_reg(addr),
+            // STAT: el bit 7 no existe físicamente y siempre lee 1.
+            0xFF41 => self.ppu.read_reg(addr) | 0x80,
+            // LY: línea actual de escaneo (solo lectura).
+            0xFF44 => self.ppu.ly,
+            // OAM DMA: devuelve el último byte alto escrito.
+            0xFF46 => self.dma_reg,
+            _ => 0xFF,
+        }
+    }
+
+    /// Escribe en un registro de E/S (`0xFF00..=0xFF7F`) respetando registros de solo lectura.
+    fn write_io(&mut self, addr: u16, val: u8) {
+        match addr {
+            0xFF00 => self.joypad.write(val),
+            0xFF01..=0xFF02 => self.serial.write(addr, val),
+            0xFF04 => {
+                // Cualquier escritura en DIV (0xFF04) reinicia el contador interno a 0.
+                self.timer.write(addr, val);
+                self.timer.internal_counter = 0;
+            }
+            0xFF05..=0xFF07 => self.timer.write(addr, val),
+            0xFF0F => self.interrupts.if_reg = (val & 0x1F) | 0xE0,
+            0xFF10..=0xFF26 | 0xFF30..=0xFF3F => self.apu.write(addr, val),
+            0xFF40..=0xFF43 | 0xFF45 | 0xFF47..=0xFF4B => self.ppu.write_reg(addr, val),
+            // LY (0xFF44) es estrictamente de solo lectura.
+            0xFF44 => {}
+            // Inicia transferencia OAM DMA de 160 bytes desde XX00 a FE00 en 160 M-cycles.
+            0xFF46 => {
+                self.dma_reg = val;
+                self.dma_active = true;
+                self.dma_source_high = val;
+                self.dma_byte_index = 0;
+                self.dma_cycles_accum = 0;
+            }
+            // Escribir un valor distinto de cero en 0xFF50 desmapea la boot ROM hasta el reinicio.
+            0xFF50 if val != 0 => {
+                self.boot_rom_enabled = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Comprueba si el acceso de la CPU a VRAM está bloqueado por la PPU.
+    const fn is_vram_locked(&self) -> bool {
+        self.ppu_memory_lock && matches!(self.ppu.mode, PpuMode::Drawing)
+    }
+
+    /// Comprueba si el acceso de la CPU a OAM está bloqueado por OAM DMA o por la PPU.
+    const fn is_oam_locked(&self) -> bool {
+        self.dma_active
+            || (self.ppu_memory_lock
+                && matches!(self.ppu.mode, PpuMode::OamScan | PpuMode::Drawing))
+    }
+
+    /// Copia 1 byte cada M-cycle (4 T-cycles) hasta completar los 160 bytes de OAM.
+    fn tick_oam_dma(&mut self, t_cycles: u32) {
+        if !self.dma_active {
+            return;
+        }
+        self.dma_cycles_accum += t_cycles;
+        while self.dma_cycles_accum >= 4 && self.dma_active {
+            self.dma_cycles_accum -= 4;
+            let src = (u16::from(self.dma_source_high) << 8) | u16::from(self.dma_byte_index);
+            let byte = self.dma_read_source(src);
+            let dst_idx = usize::from(self.dma_byte_index);
+            if dst_idx < OAM_SIZE {
+                self.ppu.oam[dst_idx] = byte;
+            }
+            self.dma_byte_index += 1;
+            if usize::from(self.dma_byte_index) >= OAM_SIZE {
+                self.dma_active = false;
+                self.dma_cycles_accum = 0;
+            }
+        }
+    }
+
+    /// Lee un byte para el controlador OAM DMA (en DMG, `0xE000..=0xFFFF` lee espejo de WRAM).
+    fn dma_read_source(&self, addr: u16) -> u8 {
+        match addr {
+            0x0000..=0x00FF => {
+                if self.boot_rom_enabled {
+                    if let Some(boot) = &self.boot_rom {
+                        return boot[usize::from(addr)];
+                    }
+                }
+                self.cartridge.read(addr)
+            }
+            0x0100..=0x7FFF => self.cartridge.read(addr),
+            0x8000..=0x9FFF => self.ppu.vram[usize::from(addr - 0x8000)],
+            0xA000..=0xBFFF => self.cartridge.read(addr),
+            0xC000..=0xDFFF => self.wram[usize::from(addr - 0xC000)],
+            0xE000..=0xFFFF => self.wram[usize::from(addr - 0xE000)],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cartridge::header::{CartridgeHeader, MIN_ROM_SIZE};
+
+    fn dummy_bus(boot_rom: Option<[u8; 256]>) -> Bus {
+        let mut rom = vec![0u8; MIN_ROM_SIZE];
+        rom[0x0000] = 0x11;
+        rom[0x0100] = 0x22;
+        rom[0x0147] = 0x03; // MBC1+RAM+BATTERY
+        rom[0x0148] = 0x00; // 32 KiB
+        rom[0x0149] = 0x02; // 8 KiB RAM
+        rom[0x014D] = CartridgeHeader::compute_checksum(&rom);
+        let cart = Cartridge::from_rom(rom, None).unwrap();
+        Bus::new(cart, boot_rom)
+    }
+
+    #[test]
+    fn memory_map_wram_echo_hram_unusable_and_io_masks() {
+        let mut bus = dummy_bus(None);
+
+        // WRAM y su reflejo bidireccional en Echo RAM.
+        bus.write8(0xC123, 0xAB);
+        assert_eq!(bus.read8(0xE123), 0xAB);
+        bus.write8(0xFDFF, 0xCD);
+        assert_eq!(bus.read8(0xDDFF), 0xCD);
+
+        // HRAM e IE.
+        bus.write8(0xFF80, 0x42);
+        bus.write8(0xFFFE, 0x99);
+        bus.write8(0xFFFF, 0x1F);
+        assert_eq!(bus.read8(0xFF80), 0x42);
+        assert_eq!(bus.read8(0xFFFE), 0x99);
+        assert_eq!(bus.read8(0xFFFF), 0x1F);
+
+        // Región no usable y registros sin mapear leen 0xFF.
+        bus.write8(0xFEA0, 0x12);
+        assert_eq!(bus.read8(0xFEA0), 0xFF);
+        assert_eq!(bus.read8(0xFF03), 0xFF);
+        assert_eq!(bus.read8(0xFF7F), 0xFF);
+
+        // IF conserva bits 5-7 a 1; STAT conserva bit 7 a 1; LY es de solo lectura; DIV se pone a 0.
+        bus.write8(0xFF0F, 0x05);
+        assert_eq!(bus.read8(0xFF0F), 0xE5);
+        assert_eq!(bus.read8(0xFF41) & 0x80, 0x80);
+
+        bus.ppu.ly = 144;
+        bus.write8(0xFF44, 0x00);
+        assert_eq!(bus.read8(0xFF44), 144);
+
+        bus.timer.internal_counter = 0xABCD;
+        bus.write8(0xFF04, 0x99);
+        assert_eq!(bus.timer.internal_counter, 0);
+    }
+
+    #[test]
+    fn boot_rom_overlays_first_256_bytes_until_disabled_via_ff50() {
+        let mut boot = [0u8; 256];
+        boot[0x00] = 0xEE;
+        let mut bus = dummy_bus(Some(boot));
+
+        assert_eq!(bus.read8(0x0000), 0xEE);
+        assert_eq!(bus.read8(0x0100), 0x22);
+
+        // Escribir 0 no desactiva la boot ROM; escribir 1 la desmapea permanentemente.
+        bus.write8(0xFF50, 0x00);
+        assert_eq!(bus.read8(0x0000), 0xEE);
+
+        bus.write8(0xFF50, 0x01);
+        assert_eq!(bus.read8(0x0000), 0x11);
+
+        bus.write8(0xFF50, 0x00);
+        assert_eq!(bus.read8(0x0000), 0x11);
+    }
+
+    #[test]
+    fn ppu_lock_flag_controls_vram_and_oam_access() {
+        let mut bus = dummy_bus(None);
+        bus.ppu.mode = PpuMode::Drawing;
+
+        // Con `ppu_memory_lock == false` (por defecto hasta Fase 7), permite acceso normal.
+        bus.write8(0x8000, 0x33);
+        bus.write8(0xFE00, 0x44);
+        assert_eq!(bus.read8(0x8000), 0x33);
+        assert_eq!(bus.read8(0xFE00), 0x44);
+
+        // Con `ppu_memory_lock == true`, modo 3 bloquea tanto VRAM como OAM.
+        bus.ppu_memory_lock = true;
+        assert_eq!(bus.read8(0x8000), 0xFF);
+        assert_eq!(bus.read8(0xFE00), 0xFF);
+        bus.write8(0x8000, 0x77);
+        bus.write8(0xFE00, 0x88);
+
+        // En HBlank vuelven a ser visibles sin haberse sobrescrito.
+        bus.ppu.mode = PpuMode::HBlank;
+        assert_eq!(bus.read8(0x8000), 0x33);
+        assert_eq!(bus.read8(0xFE00), 0x44);
+    }
+
+    #[test]
+    fn oam_dma_copies_160_bytes_in_160_m_cycles() {
+        let mut bus = dummy_bus(None);
+        for i in 0..160u16 {
+            bus.write8(0xC200 + i, (i as u8).wrapping_mul(3));
+        }
+
+        bus.write8(0xFF46, 0xC2);
+        assert_eq!(bus.read8(0xFF46), 0xC2);
+        assert!(bus.dma_active);
+        // Mientras el DMA está activo, la CPU lee 0xFF en OAM.
+        assert_eq!(bus.read8(0xFE00), 0xFF);
+
+        // 159 M-cycles (636 T-cycles): aún falta 1 byte.
+        bus.tick(159 * 4);
+        assert!(bus.dma_active);
+
+        // Último M-cycle (4 T-cycles): transferencia completa de los 160 bytes.
+        bus.tick(4);
+        assert!(!bus.dma_active);
+        for i in 0..160u16 {
+            assert_eq!(bus.read8(0xFE00 + i), (i as u8).wrapping_mul(3));
+        }
     }
 }
