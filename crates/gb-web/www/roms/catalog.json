@@ -1,0 +1,50 @@
+[
+  {
+    "id": "tobu",
+    "title": "Tobu Tobu Girl",
+    "author": "Tangram Games",
+    "license": "MIT / CC BY 4.0",
+    "file": "./roms/tobu.gb",
+    "description": "Plataformas arcade DMG."
+  },
+  {
+    "id": "porklike",
+    "title": "Porklike GB",
+    "author": "Ben Smith",
+    "license": "MIT",
+    "file": "./roms/porklike.gb",
+    "description": "Roguelike minimalista por turnos."
+  },
+  {
+    "id": "2048",
+    "title": "2048 GB",
+    "author": "Homebrew DMG",
+    "license": "Homebrew",
+    "file": "./roms/2048.gb",
+    "description": "Puzzle numérico clásico para DMG."
+  },
+  {
+    "id": "flappyboy",
+    "title": "FlappyBoy",
+    "author": "Homebrew DMG",
+    "license": "Homebrew",
+    "file": "./roms/flappyboy.gb",
+    "description": "Arcade clásico adaptado a Game Boy."
+  },
+  {
+    "id": "super-princess-2092",
+    "title": "Super Princess 2092",
+    "author": "Homebrew DMG",
+    "license": "Homebrew",
+    "file": "./roms/super-princess-2092.gb",
+    "description": "Juego homebrew para Game Boy DMG."
+  },
+  {
+    "id": "scorching-light",
+    "title": "Scorching Light",
+    "author": "Pasqui Industry",
+    "license": "Homebrew",
+    "file": "./roms/pasquiindustry_scorchinglight_en_v1_0_1.gb",
+    "description": "Juego homebrew para Game Boy DMG."
+  }
+]

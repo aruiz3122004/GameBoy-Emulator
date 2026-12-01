@@ -443,7 +443,6 @@ dependencies = [
  "gb-core",
  "js-sys",
  "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]

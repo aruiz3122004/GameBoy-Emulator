@@ -8,6 +8,8 @@
 - Fase 3: Timer completo (`timer.rs`), Joypad (`joypad.rs`), interrupción de Timer y de Joypad integradas en el `Bus`; `02-interrupts`, `instr_timing` y `cpu_instrs` completo pasan.
 - Fase 4: PPU por scanline completa (`ppu.rs`: modos 0-3, línea OR de `STAT`, fondo, window con contador interno y sprites 8x8/8x16 con prioridades), `LY` real activo por defecto, ventana interactiva con `minifb`, controles, capturas PNG (`--screenshot` / `F12`) y limitador de 59,7275 FPS en `gb-desktop`; `dmg-acid2` coincide píxel a píxel (0/23.040 diferencias).
 - Fase 8: Depurador — desensamblador LR35902 completo (`cpu/disasm.rs`), lectura sin bloqueos (`Bus::peek8`) y registro de escrituras sin asignaciones (`Bus::track_writes`), API de inspección y `TraceBuffer` circular (`debug.rs`), soporte de `--trace` (volcado en error) y depurador interactivo por terminal (`--debug` en `gb-desktop/src/debugger.rs`) con breakpoints por PC, watchpoints de escritura, `step`, `continue`, `frame` y volcados de registros, desensamblado, memoria, tiles, BG/Window, OAM e I/O.
+- Fase 9: Web (`gb-web`) — enlace `wasm-bindgen` (`WasmEmulator` con `WebClock` vía `js_sys::Date::now()`), interfaz estática en `crates/gb-web/www/` con canvas 160×144 escalado, paletas seleccionables, teclado y controles táctiles multitouch, carga de ROM por selector o arrastre (sin ROMs comerciales), guardado automático de batería en IndexedDB (más exportar/importar `.sav`), audio estéreo con Web Audio (`AudioWorklet`), paneles de debug (registros CPU/I/O, desensamblado y visor de los 384 tiles de VRAM) y workflow de despliegue a GitHub Pages (`.github/workflows/deploy-pages.yml`).
+- Fase 10: Pulido — `README.md` completo (controles, guías desktop/WASM, juegos homebrew legales, diagrama Mermaid, tabla de tests, rendimiento headless y limitaciones), `docs/ARCHITECTURE.md`, workflow de CI (`.github/workflows/ci.yml`) y medición de rendimiento en headless (`~1.113 FPS` en `--release`).
 
 ## Siguiente paso
 - Siguiente fase según `SPEC.md`.
@@ -37,13 +39,12 @@
 - `TraceBuffer` (`gb-core/src/debug.rs`) pre-asigna un buffer circular de entradas compactas `(pc, [u8; 3], Registers)` para no asignar en el bucle de emulación y solo desensambla/formatea al volcar (`--trace` o comando `trace`).
 
 ## Tests
-- Pasan: 77 tests unitarios en `gb-core` (1 ignorado), 3 tests en `gb-desktop` (`dmg-acid2` + 2 de `debugger`), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` y `cargo check -p gb-core --target wasm32-unknown-unknown`.
+- Pasan: 77 tests unitarios en `gb-core` (1 ignorado), 3 tests en `gb-desktop` (`dmg-acid2` + 2 de `debugger`), 3 tests en `gb-web`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`, `cargo check -p gb-core --target wasm32-unknown-unknown` y `cargo build -p gb-web --target wasm32-unknown-unknown --release`.
 - Verificado con `--headless --screenshot`: `dmg-acid2` coincide al 100 % con `reference-dmg.png` (23.040/23.040 píxeles idénticos).
 - Verificado con `--headless --serial`: `02-interrupts` → "Passed"; `instr_timing` → "Passed"; `cpu_instrs` combinada → "Passed all tests" (01..=11 ok).
 - Validación previa reportada: ROMs individuales `01` y `03`..=`11` con "Passed" y coincidencia con `gameboy-doctor`.
 - Fallan: ninguno.
 
 ## Pendientes
-- Fase 9: frontend web (`gb-web`) en WASM con canvas, controles, guardado en navegador, audio Web Audio y paneles de depuración.
-- Fase 10: pulido final (`README.md`, `docs/ARCHITECTURE.md`, CI y medición de rendimiento).
-- Descargar suites de Mooneye en `tests/roms/` cuando correspondan.
+- Fase 7 (precisión por M-cycle, bloqueo VRAM/OAM, modo 3 variable) y descargar suites de Mooneye en `tests/roms/` cuando correspondan.
+- Opcional: save states y grabación de GIFs de demostración en `docs/media/demo.gif`.

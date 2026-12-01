@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>rustboy · Emulador Game Boy DMG</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>rustboy</h1>
+    </div>
+
+    <div class="toolbar">
+      <label class="btn btn-primary btn-with-icon" for="rom-input" title="Subir archivo ROM (.gb)">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 16V4m0 0l-4 4m4-4l4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+        </svg>
+        <span>Cargar ROM</span>
+      </label>
+      <input id="rom-input" type="file" accept=".gb,.gbc,.rom" hidden />
+
+      <div class="toolbar-group" role="group" aria-label="Controles del emulador">
+        <button id="btn-pause" class="icon-btn" type="button" disabled title="Pausar" aria-label="Pausar">
+          <svg id="icon-pause" class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="6" y="4" width="4" height="16" rx="1" />
+            <rect x="14" y="4" width="4" height="16" rx="1" />
+          </svg>
+          <svg id="icon-play" class="icon hidden" viewBox="0 0 24 24" aria-hidden="true">
+            <polygon points="6,4 20,12 6,20" />
+          </svg>
+        </button>
+
+        <button id="btn-reset" class="icon-btn" type="button" disabled title="Reiniciar ROM" aria-label="Reiniciar ROM">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5" />
+          </svg>
+        </button>
+
+        <button id="btn-audio" class="icon-btn" type="button" title="Silenciar audio" aria-label="Silenciar audio">
+          <svg id="icon-audio-on" class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <polygon points="4,9 9,9 14,5 14,19 9,15 4,15" />
+            <path d="M17.5 8.5a5 5 0 0 1 0 7M20 6a8.5 8.5 0 0 1 0 12" />
+          </svg>
+          <svg id="icon-audio-off" class="icon hidden" viewBox="0 0 24 24" aria-hidden="true">
+            <polygon points="4,9 9,9 14,5 14,19 9,15 4,15" />
+            <path d="M17 9l5 6m0-6l-5 6" />
+          </svg>
+        </button>
+
+        <button id="btn-palette" class="icon-btn palette-btn" type="button" data-palette="0"
+          title="Paleta: DMG (clic para cambiar)" aria-label="Cambiar paleta de color">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 0-5H13a1.5 1.5 0 0 1 0-3h3.5A4.5 4.5 0 0 0 21 8.5C21 5.46 16.97 3 12 3z" />
+            <circle cx="7.5" cy="10.5" r="1.2" class="swatch-dot" />
+            <circle cx="10.5" cy="7.5" r="1.2" class="swatch-dot" />
+            <circle cx="14.5" cy="7.5" r="1.2" class="swatch-dot" />
+            <circle cx="17" cy="10.5" r="1.2" class="swatch-dot" />
+          </svg>
+        </button>
+
+        <button id="btn-export-sav" class="icon-btn" type="button" disabled title="Exportar partida (.sav)"
+          aria-label="Exportar partida">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 4v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+          </svg>
+        </button>
+
+        <label class="icon-btn btn-disabled" id="label-import-sav" for="sav-input" title="Importar partida (.sav)"
+          aria-label="Importar partida">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 20h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7l-2-2H4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2z" />
+            <path d="M12 11v6m0-6l-2.5 2.5M12 11l2.5 2.5" />
+          </svg>
+        </label>
+        <input id="sav-input" type="file" accept=".sav" hidden disabled />
+
+        <button id="btn-debug" class="icon-btn" type="button" aria-expanded="false" title="Panel de depuración"
+          aria-label="Panel de depuración">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M9 9h6v6a3 3 0 0 1-6 0V9z" />
+            <path d="M10 9V7a2 2 0 1 1 4 0v2M9 11H5m14 0h-4M9 14H5m14 0h-4M9 6L7 4m8 2l2-2M9 17l-2 2m8-2l2 2" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Barra lateral izquierda: repertorio de ROMs homebrew precargadas -->
+    <aside class="library-panel" aria-label="Juegos precargados">
+      <div class="library-header">
+        <div class="library-title">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="5" y="3" width="14" height="18" rx="2" />
+            <rect x="8" y="6" width="8" height="6" rx="1" />
+            <path d="M8 16h8" />
+          </svg>
+          <h2>Juegos precargados</h2>
+        </div>
+
+        <div class="info-popover-wrap" id="library-info-wrap">
+          <button id="btn-library-info" class="info-btn" type="button"
+            aria-label="Información sobre las ROMs precargadas" aria-expanded="false">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M9.5 9.5a2.5 2.5 0 0 1 4.9.8c0 1.7-2.4 2.1-2.4 3.4" />
+              <circle cx="12" cy="17" r="0.7" fill="currentColor" stroke="none" />
+            </svg>
+          </button>
+          <div class="info-popover" id="library-info-popover" role="tooltip">
+            Juegos <strong>homebrew</strong> con licencia de libre redistribución (MIT, CC BY, etc.). No se incluyen
+            ROMs comerciales.
+          </div>
+        </div>
+      </div>
+      <div id="rom-catalog" class="rom-catalog">
+        <p class="catalog-empty">Cargando catálogo…</p>
+      </div>
+    </aside>
+
+    <!-- Consola principal -->
+    <section class="console-section" id="drop-zone" aria-label="Consola Game Boy">
+      <div class="bezel" id="bezel">
+        <div class="bezel-header">
+          <span class="power-led" id="power-led"></span>
+          <div class="bezel-tools">
+            <button id="btn-size" class="bezel-btn" type="button" title="Agrandar o reducir pantalla"
+              aria-label="Agrandar o reducir pantalla">
+              <svg id="icon-expand" class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+              </svg>
+              <svg id="icon-shrink" class="icon icon-sm hidden" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7" />
+              </svg>
+            </button>
+            <button id="btn-fullscreen" class="bezel-btn" type="button" title="Pantalla completa"
+              aria-label="Pantalla completa">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="screen-wrap" id="screen-wrap">
+          <canvas id="screen" width="160" height="144"></canvas>
+          <div class="drop-overlay" id="drop-overlay">
+            <p>Elige un juego de la izquierda, arrastra una ROM <code>.gb</code> o pulsa <strong>Cargar ROM</strong></p>
+          </div>
+        </div>
+
+        <div class="status-bar">
+          <span id="rom-status">Sin ROM cargada</span>
+        </div>
+      </div>
+
+      <!-- Controles táctiles para móvil / tablet -->
+      <div class="touch-controls" aria-label="Controles táctiles">
+        <div class="dpad">
+          <button class="pad-btn pad-up" type="button" data-button="2" aria-label="Arriba">▲</button>
+          <button class="pad-btn pad-left" type="button" data-button="1" aria-label="Izquierda">◀</button>
+          <span class="pad-center" aria-hidden="true"></span>
+          <button class="pad-btn pad-right" type="button" data-button="0" aria-label="Derecha">▶</button>
+          <button class="pad-btn pad-down" type="button" data-button="3" aria-label="Abajo">▼</button>
+        </div>
+
+        <div class="action-buttons">
+          <button class="round-btn" type="button" data-button="5">B</button>
+          <button class="round-btn" type="button" data-button="4">A</button>
+        </div>
+
+        <div class="meta-buttons">
+          <button class="pill-btn" type="button" data-button="6">SELECT</button>
+          <button class="pill-btn" type="button" data-button="7">START</button>
+        </div>
+      </div>
+
+      <!-- Leyenda visual ordenada de controles de teclado -->
+      <div class="controls-card" aria-label="Atajos de teclado">
+        <div class="control-item">
+          <span class="control-label">Cruceta</span>
+          <span class="key-group"><kbd>↑</kbd><kbd>↓</kbd><kbd>←</kbd><kbd>→</kbd> / <kbd>WASD</kbd></span>
+        </div>
+        <div class="control-item">
+          <span class="control-label">Botón A</span>
+          <span class="key-group"><kbd>Z</kbd> / <kbd>J</kbd></span>
+        </div>
+        <div class="control-item">
+          <span class="control-label">Botón B</span>
+          <span class="key-group"><kbd>X</kbd> / <kbd>K</kbd></span>
+        </div>
+        <div class="control-item">
+          <span class="control-label">Start / Select</span>
+          <span class="key-group"><kbd>Enter</kbd> · <kbd>Shift</kbd></span>
+        </div>
+        <div class="control-item">
+          <span class="control-label">Pausa</span>
+          <span class="key-group"><kbd>Espacio</kbd></span>
+        </div>
+        <div class="control-item">
+          <span class="control-label">Turbo</span>
+          <span class="key-group"><kbd>Tab</kbd></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel lateral derecho: depuración -->
+    <aside class="debug-panel hidden" id="debug-panel" aria-label="Panel de depuración">
+      <div class="debug-header">
+        <div>
+          <h2>Depuración</h2>
+          <span id="fps-status" class="debug-fps">0.0 FPS</span>
+        </div>
+        <div class="debug-actions">
+          <button id="btn-step" class="btn btn-sm btn-debug-action" type="button" disabled
+            title="Ejecutar una instrucción">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <polygon points="5,5 14,12 5,19" />
+              <line x1="18" y1="5" x2="18" y2="19" />
+            </svg>
+            <span>Paso</span>
+          </button>
+          <button id="btn-frame" class="btn btn-sm btn-debug-action" type="button" disabled
+            title="Avanzar un frame completo">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <polygon points="4,5 12,12 4,19" />
+              <polygon points="12,5 20,12 12,19" />
+            </svg>
+            <span>+1 Frame</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="debug-block">
+        <h3>Registros CPU e I/O</h3>
+        <pre id="debug-registers">Carga una ROM para inspeccionar los registros.</pre>
+      </div>
+
+      <div class="debug-block">
+        <h3>Desensamblado (PC)</h3>
+        <pre id="debug-disasm"></pre>
+      </div>
+
+      <div class="debug-block">
+        <h3>Tiles VRAM (384 tiles · 16×24)</h3>
+        <canvas id="tiles-canvas" width="128" height="192"></canvas>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-left">
+      <span class="footer-roms-link">Download ROMS -&gt; <a href="https://hh.gbdev.io/" target="_blank"
+          rel="noopener noreferrer">Homebrew Hub</a></span>
+
+    </div>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+
+</html>

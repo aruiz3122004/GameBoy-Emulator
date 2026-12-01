@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, tests y build wasm
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar toolchain de Rust (rustfmt, clippy, wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Caché de Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Comprobar formato (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Analizar con Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Ejecutar tests del workspace
+        run: cargo test --workspace
+
+      - name: Compilar gb-core y gb-web para wasm32
+        run: cargo build -p gb-core -p gb-web --target wasm32-unknown-unknown --release
