@@ -14,10 +14,11 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, ValueEnum};
 use gb_core::cartridge::header::{CartridgeHeader, CgbFlag};
+use gb_core::cartridge::Clock;
 use gb_core::gameboy::{CLOCK_SPEED_HZ, TCYCLES_PER_FRAME};
 use gb_core::joypad::JoypadButton;
 use gb_core::ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
@@ -35,6 +36,20 @@ const SLEEP_SPIN_MARGIN: Duration = Duration::from_millis(2);
 
 /// Intervalo de refresco del contador de FPS en la barra de título.
 const TITLE_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Intervalo de autoguardado periódico de la RAM con batería (`.sav`).
+const SAVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Reloj del sistema para el RTC de cartuchos MBC3.
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_unix_secs(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+}
 
 /// Paleta verde clásica inspirada en la pantalla LCD de Game Boy.
 const PALETTE_GREEN: [u32; 4] = [0x00E0_F8D0, 0x0088_C070, 0x0034_6856, 0x0008_1820];
@@ -158,7 +173,7 @@ fn run(cli: &Cli) -> Result<(), String> {
     };
 
     let expected_checksum = CartridgeHeader::compute_checksum(&rom_bytes);
-    let mut gb = GameBoy::new(rom_bytes.clone(), boot_rom, None)
+    let mut gb = GameBoy::new(rom_bytes.clone(), boot_rom, Some(Box::new(SystemClock)))
         .map_err(|err| format!("ROM '{}' inválida: {err}", cli.rom.display()))?;
 
     let header = &gb.bus.cartridge.header;
@@ -169,12 +184,76 @@ fn run(cli: &Cli) -> Result<(), String> {
         );
     }
 
+    let save_path = resolve_save_path(cli);
+    load_battery_save(&mut gb, &save_path);
+
     if cli.headless {
-        return run_headless(cli, &mut gb);
+        return run_headless(cli, &mut gb, &save_path);
     }
 
-    print_header(cli, header, expected_checksum);
-    run_window(cli, &mut gb, &rom_bytes, boot_rom)
+    print_header(cli, &gb.bus.cartridge.header, expected_checksum);
+    run_window(cli, &mut gb, &rom_bytes, boot_rom, &save_path)
+}
+
+/// Calcula la ruta del archivo `.sav` (junto a la ROM o dentro de `--save-dir`).
+fn resolve_save_path(cli: &Cli) -> PathBuf {
+    let sav_with_ext = cli.rom.with_extension("sav");
+    match &cli.save_dir {
+        Some(dir) => {
+            let file_name = sav_with_ext
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("save.sav"));
+            dir.join(file_name)
+        }
+        None => sav_with_ext,
+    }
+}
+
+/// Carga el archivo `.sav` si el cartucho tiene batería y el archivo existe.
+fn load_battery_save(gb: &mut GameBoy, save_path: &Path) {
+    if !gb.bus.cartridge.header.has_battery {
+        return;
+    }
+    match fs::read(save_path) {
+        Ok(bytes) => {
+            if let Err(err) = gb.bus.cartridge.load_save_data(&bytes) {
+                eprintln!("Aviso: no se pudo cargar '{}': {err}", save_path.display());
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            eprintln!("Aviso: no se pudo leer '{}': {err}", save_path.display());
+        }
+    }
+}
+
+/// Guarda el archivo `.sav` en disco si el cartucho tiene batería y hay cambios pendientes.
+fn flush_save_if_dirty(gb: &mut GameBoy, save_path: &Path) -> Result<(), String> {
+    if !gb.bus.cartridge.header.has_battery || !gb.bus.cartridge.ram_dirty {
+        return Ok(());
+    }
+    let Some(data) = gb
+        .bus
+        .cartridge
+        .save_data()
+        .map_err(|err| format!("error al exportar guardado: {err}"))?
+    else {
+        return Ok(());
+    };
+    if let Some(parent) = save_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "no se pudo crear el directorio '{}': {err}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    fs::write(save_path, data)
+        .map_err(|err| format!("no se pudo guardar '{}': {err}", save_path.display()))?;
+    gb.bus.cartridge.ram_dirty = false;
+    Ok(())
 }
 
 /// Abre el archivo o salida estándar para `gameboy-doctor` cuando `--doctor` está activo.
@@ -213,7 +292,7 @@ fn step_one_frame(gb: &mut GameBoy, doctor: &mut Option<Box<dyn Write>>) -> Resu
 }
 
 /// Ejecuta `--frames N` frames sin ventana, con `--doctor`, `--serial` y `--screenshot` opcionales.
-fn run_headless(cli: &Cli, gb: &mut GameBoy) -> Result<(), String> {
+fn run_headless(cli: &Cli, gb: &mut GameBoy, save_path: &Path) -> Result<(), String> {
     let frames = cli
         .frames
         .ok_or_else(|| "--headless requiere --frames N".to_string())?;
@@ -243,6 +322,7 @@ fn run_headless(cli: &Cli, gb: &mut GameBoy) -> Result<(), String> {
     if let Some(path) = &cli.screenshot {
         save_screenshot_png(path, gb.framebuffer(), cli.palette)?;
     }
+    flush_save_if_dirty(gb, save_path)?;
     result
 }
 
@@ -252,6 +332,7 @@ fn run_window(
     gb: &mut GameBoy,
     rom_bytes: &[u8],
     boot_rom: Option<[u8; 256]>,
+    save_path: &Path,
 ) -> Result<(), String> {
     let game_title = resolve_game_title(cli, gb);
     let win_width = SCREEN_WIDTH * (cli.scale as usize);
@@ -280,6 +361,7 @@ fn run_window(
     let mut next_deadline = Instant::now() + FRAME_DURATION;
     let mut fps_timer = Instant::now();
     let mut fps_frames: u32 = 0;
+    let mut save_timer = Instant::now();
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
         // Tecla P: alternar pausa.
@@ -294,14 +376,15 @@ fn run_window(
             }
         }
 
-        // Tecla R: reinicio en caliente conservando la RAM externa del cartucho.
+        // Tecla R: reinicio en caliente conservando la RAM/RTC del cartucho.
         if window.is_key_pressed(Key::R, KeyRepeat::No) {
-            let saved_ram = std::mem::take(&mut gb.bus.cartridge.ram);
+            let saved_data = gb.bus.cartridge.save_data().ok().flatten();
             let ram_dirty = gb.bus.cartridge.ram_dirty;
-            let mut reset_gb = GameBoy::new(rom_bytes.to_vec(), boot_rom, None)
-                .map_err(|err| format!("error al reiniciar la ROM: {err}"))?;
-            if reset_gb.bus.cartridge.ram.len() == saved_ram.len() {
-                reset_gb.bus.cartridge.ram = saved_ram;
+            let mut reset_gb =
+                GameBoy::new(rom_bytes.to_vec(), boot_rom, Some(Box::new(SystemClock)))
+                    .map_err(|err| format!("error al reiniciar la ROM: {err}"))?;
+            if let Some(data) = saved_data {
+                let _ = reset_gb.bus.cartridge.load_save_data(&data);
                 reset_gb.bus.cartridge.ram_dirty = ram_dirty;
             }
             if cli.doctor {
@@ -348,6 +431,13 @@ fn run_window(
             }
         }
 
+        if save_timer.elapsed() >= SAVE_INTERVAL {
+            if let Err(err) = flush_save_if_dirty(gb, save_path) {
+                eprintln!("Aviso: {err}");
+            }
+            save_timer = Instant::now();
+        }
+
         // Limitador de velocidad: 59,7275 FPS normales, sin límite con Tab, reposo ligero en pausa.
         if paused {
             thread::sleep(Duration::from_millis(16));
@@ -366,6 +456,7 @@ fn run_window(
     if let Some(path) = &cli.screenshot {
         save_screenshot_png(path, gb.framebuffer(), cli.palette)?;
     }
+    flush_save_if_dirty(gb, save_path)?;
     Ok(())
 }
 
