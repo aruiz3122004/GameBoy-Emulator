@@ -12,22 +12,23 @@ Emulador de **Game Boy original (DMG)** escrito en Rust como workspace modular (
 
 | Sección | Contenido | Ir |
 | :--- | :--- | :--- |
-| **Demostración** | Capturas / GIFs del emulador | [Ver](#-demostración-visual) |
-| **Jugar en local** | Compilar y ejecutar `gb-desktop` + CLI | [Ver](#-cómo-compilar-y-ejecutar-en-local-gb-desktop) |
-| **Jugar en navegador** | Compilar `gb-web` (WASM) y GitHub Pages | [Ver](#-cómo-compilar-y-probar-en-el-navegador-gb-web--wasm) |
-| **ROMs y catálogo web** | Dónde conseguir `.gb`, compatibilidad, legalidad y `catalog.json` | [Ver](#-roms-homebrew-compatibilidad-y-catálogo-web) |
-| **Controles** | Mapeo de teclado y controles táctiles | [Ver](#-controles) |
-| **Arquitectura y fases** | Diagrama Mermaid, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) y roadmap | [Ver](#-arquitectura-y-fases-de-desarrollo) |
-| **Tests y rendimiento** | Suite de pruebas, Blargg, `dmg-acid2` y FPS en headless | [Ver](#-tests-y-rendimiento) |
-| **Limitaciones y licencia** | Alcance DMG actual y licencia `MIT OR Apache-2.0` | [Ver](#-limitaciones-conocidas) |
+| **Demostración** | Capturas del emulador | [Ver](#demostración-visual) |
+| **Jugar en local** | Compilar y ejecutar `gb-desktop` + CLI | [Ver](#cómo-compilar-y-ejecutar-en-local-gb-desktop) |
+| **Jugar en navegador** | Compilar `gb-web` (WASM) y GitHub Pages | [Ver](#cómo-compilar-y-probar-en-el-navegador-gb-web--wasm) |
+| **ROMs y catálogo web** | Dónde conseguir `.gb`, compatibilidad, legalidad y `catalog.json` | [Ver](#roms-homebrew-compatibilidad-y-catálogo-web) |
+| **Controles** | Mapeo de teclado y controles táctiles | [Ver](#controles) |
+| **Arquitectura y fases** | Diagrama Mermaid, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) y roadmap | [Ver](#arquitectura-y-fases-de-desarrollo) |
+| **Tests y rendimiento** | Suite de pruebas, Blargg, `dmg-acid2` y FPS en headless | [Ver](#tests-y-rendimiento) |
+| **Limitaciones y licencia** | Alcance DMG actual y licencia `MIT OR Apache-2.0` | [Ver](#limitaciones-conocidas) |
 
 ---
 
 ## Demostración visual
 
-> Espacio reservado para capturas o GIFs de la interfaz (puedes capturar PNGs con `F12` en `gb-desktop` y guardar tu GIF en `docs/media/demo.gif`):
->
-> `![Demo de rustboy](docs/media/demo.gif)`
+| | |
+| :---: | :---: |
+| ![Captura 1 de rustboy](imgs/emugb_1.png) | ![Captura 2 de rustboy](imgs/emugb_2.png) |
+| ![Captura 3 de rustboy](imgs/emugb_3.png) | ![Captura 4 de rustboy](imgs/emugb_4.png) |
 
 ---
 
