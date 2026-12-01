@@ -7,6 +7,7 @@
 - Fase 2b: CPU parte 2: 256 opcodes `0xCB` (`cpu/cb.rs`), despacho de interrupciones (20 T-cycles), `GameBoy::step`/`run_frame`, puerto serie básico (`serial.rs`), `LY = 0x90` fijo temporal (`fixed_ly`) y flags CLI `--headless --frames N`, `--serial`, `--doctor` / `--doctor-out`.
 - Fase 3: Timer completo (`timer.rs`), Joypad (`joypad.rs`), interrupción de Timer y de Joypad integradas en el `Bus`; `02-interrupts`, `instr_timing` y `cpu_instrs` completo pasan.
 - Fase 4: PPU por scanline completa (`ppu.rs`: modos 0-3, línea OR de `STAT`, fondo, window con contador interno y sprites 8x8/8x16 con prioridades), `LY` real activo por defecto, ventana interactiva con `minifb`, controles, capturas PNG (`--screenshot` / `F12`) y limitador de 59,7275 FPS en `gb-desktop`; `dmg-acid2` coincide píxel a píxel (0/23.040 diferencias).
+- Fase 8: Depurador — desensamblador LR35902 completo (`cpu/disasm.rs`), lectura sin bloqueos (`Bus::peek8`) y registro de escrituras sin asignaciones (`Bus::track_writes`), API de inspección y `TraceBuffer` circular (`debug.rs`), soporte de `--trace` (volcado en error) y depurador interactivo por terminal (`--debug` en `gb-desktop/src/debugger.rs`) con breakpoints por PC, watchpoints de escritura, `step`, `continue`, `frame` y volcados de registros, desensamblado, memoria, tiles, BG/Window, OAM e I/O.
 
 ## Siguiente paso
 - Siguiente fase según `SPEC.md`.
@@ -32,16 +33,17 @@
 - `Timer`: el desbordamiento deja TIMA a 0 durante 4 T-cycles (1 M-cycle) y después recarga TMA y pide `Interrupt::Timer` (no antes).
 - `Joypad`: `pressed_mask` usa 0-3 = derecha/izquierda/arriba/abajo y 4-7 = A/B/Select/Start; `P14`/`P15` a 0 seleccionan cada línea. La interrupción se pide en el flanco de bajada de una línea seleccionada, incluso si la bajada la provoca escribir la selección con el botón ya pulsado.
 - `Bus::tick` consume el flag del joypad y pide `Interrupt::Joypad`; así el `Joypad` no necesita conocer `Interrupts`.
+- `Bus::peek8` lee VRAM/OAM sin bloqueos ni efectos secundarios para el depurador y desensamblador; `Bus::track_writes` registra hasta 4 pares `(addr, val)` por instrucción en un array fijo sin asignaciones en el heap para watchpoints de escritura.
+- `TraceBuffer` (`gb-core/src/debug.rs`) pre-asigna un buffer circular de entradas compactas `(pc, [u8; 3], Registers)` para no asignar en el bucle de emulación y solo desensambla/formatea al volcar (`--trace` o comando `trace`).
 
 ## Tests
-- Pasan: 58 tests unitarios en `gb-core` (53 previos + 5 de `ppu`), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` y build `wasm32-unknown-unknown`.
+- Pasan: 77 tests unitarios en `gb-core` (1 ignorado), 3 tests en `gb-desktop` (`dmg-acid2` + 2 de `debugger`), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` y `cargo check -p gb-core --target wasm32-unknown-unknown`.
 - Verificado con `--headless --screenshot`: `dmg-acid2` coincide al 100 % con `reference-dmg.png` (23.040/23.040 píxeles idénticos).
 - Verificado con `--headless --serial`: `02-interrupts` → "Passed"; `instr_timing` → "Passed"; `cpu_instrs` combinada → "Passed all tests" (01..=11 ok).
 - Validación previa reportada: ROMs individuales `01` y `03`..=`11` con "Passed" y coincidencia con `gameboy-doctor`.
 - Fallan: ninguno.
 
 ## Pendientes
-- Implementar desensamblador (`cpu/disasm.rs`) y `--trace`.
-- Implementar `Mbc2`, `Mbc3` (con RTC) y `Mbc5`, y guardado automático `.sav` en el bucle del frontend.
-- Implementar APU (`apu/`) y salida de audio con `cpal`.
-- Descargar suites de Mooneye en `tests/roms/` cuando correspondan sus fases.
+- Fase 9: frontend web (`gb-web`) en WASM con canvas, controles, guardado en navegador, audio Web Audio y paneles de depuración.
+- Fase 10: pulido final (`README.md`, `docs/ARCHITECTURE.md`, CI y medición de rendimiento).
+- Descargar suites de Mooneye en `tests/roms/` cuando correspondan.

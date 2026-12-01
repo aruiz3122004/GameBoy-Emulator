@@ -41,6 +41,11 @@ pub struct Bus {
     dma_source_high: u8,
     dma_byte_index: u8,
     dma_cycles_accum: u32,
+    /// Activa el registro de escrituras en memoria para los watchpoints del depurador.
+    pub track_writes: bool,
+    /// Escrituras capturadas durante el último paso (una instrucción realiza como máximo 2).
+    last_writes: [(u16, u8); 4],
+    last_write_count: u8,
 }
 
 impl Bus {
@@ -71,7 +76,49 @@ impl Bus {
             dma_source_high: 0,
             dma_byte_index: 0,
             dma_cycles_accum: 0,
+            track_writes: false,
+            last_writes: [(0, 0); 4],
+            last_write_count: 0,
         }
+    }
+
+    /// Lee un byte del mapa de memoria sin efectos secundarios ni bloqueos de VRAM/OAM.
+    ///
+    /// Pensado para el depurador y el desensamblador: permite inspeccionar VRAM u OAM
+    /// aunque la PPU esté en modo 2/3 o haya una transferencia OAM DMA en curso.
+    #[must_use]
+    pub fn peek8(&self, addr: u16) -> u8 {
+        match addr {
+            0x0000..=0x00FF => {
+                if self.boot_rom_enabled {
+                    if let Some(boot) = &self.boot_rom {
+                        return boot[usize::from(addr)];
+                    }
+                }
+                self.cartridge.read(addr)
+            }
+            0x0100..=0x7FFF => self.cartridge.read(addr),
+            0x8000..=0x9FFF => self.ppu.vram[usize::from(addr - 0x8000)],
+            0xA000..=0xBFFF => self.cartridge.read(addr),
+            0xC000..=0xDFFF => self.wram[usize::from(addr - 0xC000)],
+            0xE000..=0xFDFF => self.wram[usize::from(addr - 0xE000)],
+            0xFE00..=0xFE9F => self.ppu.oam[usize::from(addr - 0xFE00)],
+            0xFEA0..=0xFEFF => 0xFF,
+            0xFF00..=0xFF7F => self.read_io(addr),
+            0xFF80..=0xFFFE => self.hram[usize::from(addr - 0xFF80)],
+            0xFFFF => self.interrupts.ie,
+        }
+    }
+
+    /// Borra el registro de escrituras capturadas antes de ejecutar el siguiente paso.
+    pub fn clear_write_log(&mut self) {
+        self.last_write_count = 0;
+    }
+
+    /// Devuelve los pares `(dirección, valor)` escritos durante el último paso cuando `track_writes` está activo.
+    #[must_use]
+    pub fn last_writes(&self) -> &[(u16, u8)] {
+        &self.last_writes[..usize::from(self.last_write_count)]
     }
 
     /// Lee un byte del mapa de memoria de 16 bits.
@@ -124,6 +171,13 @@ impl Bus {
 
     /// Escribe un byte en el mapa de memoria de 16 bits.
     pub fn write8(&mut self, addr: u16, val: u8) {
+        if self.track_writes {
+            let idx = usize::from(self.last_write_count);
+            if idx < self.last_writes.len() {
+                self.last_writes[idx] = (addr, val);
+                self.last_write_count += 1;
+            }
+        }
         match addr {
             // Registros de control del MBC en el área de ROM.
             0x0000..=0x7FFF => self.cartridge.write(addr, val),

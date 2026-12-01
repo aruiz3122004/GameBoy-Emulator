@@ -7,9 +7,11 @@
 )]
 
 mod audio;
+mod debugger;
 
 use audio::AudioOutput;
 use gb_core::apu::StereoSample;
+use gb_core::debug::{TraceBuffer, DEFAULT_TRACE_CAPACITY};
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -189,6 +191,13 @@ fn run(cli: &Cli) -> Result<(), String> {
     let save_path = resolve_save_path(cli);
     load_battery_save(&mut gb, &save_path);
 
+    if cli.debug {
+        print_header(cli, &gb.bus.cartridge.header, expected_checksum);
+        let result = debugger::run_terminal_debugger(&mut gb);
+        flush_save_if_dirty(&mut gb, &save_path)?;
+        return result;
+    }
+
     if cli.headless {
         return run_headless(cli, &mut gb, &save_path);
     }
@@ -275,37 +284,71 @@ fn open_doctor_writer(cli: &Cli, gb: &mut GameBoy) -> Result<Option<Box<dyn Writ
     Ok(Some(writer))
 }
 
-/// Ejecuta exactamente un frame (al menos `70.224` T-cycles) registrando `doctor` si procede.
-fn step_one_frame(gb: &mut GameBoy, doctor: &mut Option<Box<dyn Write>>) -> Result<(), String> {
+/// Ejecuta exactamente un frame (al menos `70.224` T-cycles) registrando `doctor` y `--trace` si procede.
+fn step_one_frame(
+    gb: &mut GameBoy,
+    doctor: &mut Option<Box<dyn Write>>,
+    trace: &mut Option<TraceBuffer>,
+) -> Result<(), String> {
     let mut cycles = 0;
     while cycles < TCYCLES_PER_FRAME {
-        if let Some(out) = doctor.as_mut() {
-            if gb.cpu.will_execute_instruction(&gb.bus) {
+        let will_exec = if doctor.is_some() || trace.is_some() {
+            gb.cpu.will_execute_instruction(&gb.bus)
+        } else {
+            false
+        };
+        if will_exec {
+            if let Some(out) = doctor.as_mut() {
                 write_doctor_line(out, gb)
                     .map_err(|err| format!("error escribiendo el log de doctor: {err}"))?;
             }
+            if let Some(buf) = trace.as_mut() {
+                buf.record(gb);
+            }
         }
-        let step_cycles = gb
-            .step()
-            .map_err(|err| format!("emulación detenida: {err}"))?;
+        let step_cycles = match gb.step() {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(buf) = trace.as_ref() {
+                    dump_trace_on_error(buf);
+                }
+                return Err(format!("emulación detenida: {err}"));
+            }
+        };
         cycles += step_cycles;
     }
     Ok(())
 }
 
-/// Ejecuta `--frames N` frames sin ventana, con `--doctor`, `--serial` y `--screenshot` opcionales.
+/// Vuelca por `stderr` las últimas instrucciones del buffer circular cuando `--trace` está activo.
+fn dump_trace_on_error(trace: &TraceBuffer) {
+    let lines = trace.format_all();
+    if lines.is_empty() {
+        return;
+    }
+    eprintln!(
+        "--- Últimas {} instrucciones ejecutadas (--trace) ---",
+        lines.len()
+    );
+    for line in lines {
+        eprintln!("  {line}");
+    }
+}
+
+/// Ejecuta `--frames N` frames sin ventana, con `--doctor`, `--trace`, `--serial` y `--screenshot` opcionales.
 fn run_headless(cli: &Cli, gb: &mut GameBoy, save_path: &Path) -> Result<(), String> {
     let frames = cli
         .frames
         .ok_or_else(|| "--headless requiere --frames N".to_string())?;
 
     let mut doctor = open_doctor_writer(cli, gb)?;
+    let mut trace = cli.trace.then(|| TraceBuffer::new(DEFAULT_TRACE_CAPACITY));
     // Si el log de doctor va a stdout, la salida serie va a stderr para no mezclarlas.
     let serial_to_stderr = cli.doctor && cli.doctor_out.is_none();
 
     let mut result = Ok(());
     for _ in 0..frames {
-        if let Err(err) = step_one_frame(gb, &mut doctor) {
+        if let Err(err) = step_one_frame(gb, &mut doctor, &mut trace) {
             result = Err(err);
             break;
         }
@@ -353,6 +396,7 @@ fn run_window(
     window.set_target_fps(0);
 
     let mut doctor = open_doctor_writer(cli, gb)?;
+    let mut trace = cli.trace.then(|| TraceBuffer::new(DEFAULT_TRACE_CAPACITY));
     let serial_to_stderr = cli.doctor && cli.doctor_out.is_none();
 
     let audio = if cli.no_audio {
@@ -416,6 +460,9 @@ fn run_window(
                 out.clear();
             }
             *gb = reset_gb;
+            if let Some(buf) = trace.as_mut() {
+                buf.clear();
+            }
             render_to_rgb32(gb.framebuffer(), cli.palette, &mut rgb_buffer);
             next_deadline = Instant::now() + FRAME_DURATION;
         }
@@ -433,7 +480,7 @@ fn run_window(
         update_joypad_from_window(&window, gb);
 
         if !paused {
-            step_one_frame(gb, &mut doctor)?;
+            step_one_frame(gb, &mut doctor, &mut trace)?;
             if let Some(out) = &audio {
                 audio_scratch.clear();
                 gb.drain_audio_samples(&mut audio_scratch);
