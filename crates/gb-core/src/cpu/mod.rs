@@ -10,8 +10,8 @@ use crate::bus::Bus;
 use crate::error::{GbError, GbResult};
 use registers::Registers;
 
-/// T-cycles que consume la CPU por cada paso mientras está en `HALT`.
-const HALT_IDLE_CYCLES: u32 = 4;
+/// T-cycles de un M-cycle en DMG (un acceso a memoria o ciclo interno de CPU).
+const M_CYCLE: u32 = 4;
 
 /// Estado completo de la CPU DMG.
 #[derive(Debug, Clone)]
@@ -26,6 +26,8 @@ pub struct Cpu {
     pub halted: bool,
     /// Indica si debe reproducirse el HALT bug en la siguiente lectura de PC.
     pub halt_bug: bool,
+    /// T-cycles acumulados durante el `step` en curso (4 por cada M-cycle).
+    step_cycles: u32,
 }
 
 impl Cpu {
@@ -43,24 +45,29 @@ impl Cpu {
             ei_pending: false,
             halted: false,
             halt_bug: false,
+            step_cycles: 0,
         }
     }
 
-    /// Ejecuta un paso de CPU y devuelve los T-cycles consumidos.
+    /// Ejecuta un paso de CPU avanzando el bus 1 M-cycle por acceso y devuelve los T-cycles consumidos.
     ///
     /// Un paso es UNA de estas cosas: esperar en `HALT` (4 T-cycles), atender
     /// una interrupción (20 T-cycles) o ejecutar una instrucción completa.
     pub fn step(&mut self, bus: &mut Bus) -> GbResult<u32> {
+        self.step_cycles = 0;
+
         if self.halted {
             if pending_interrupts(bus) == 0 {
-                return Ok(HALT_IDLE_CYCLES);
+                self.tick_m_cycle(bus);
+                return Ok(self.step_cycles);
             }
             // Cualquier interrupción pendiente despierta, aunque IME=0.
             self.halted = false;
         }
 
         if self.ime && pending_interrupts(bus) != 0 {
-            return Ok(self.service_interrupt(bus));
+            self.service_interrupt(bus);
+            return Ok(self.step_cycles);
         }
 
         // EI solo surte efecto DESPUÉS de la instrucción que le sigue.
@@ -69,13 +76,13 @@ impl Cpu {
         let opcode_pc = self.regs.pc;
         let opcode = self.fetch8(bus);
         match instructions::execute_base(self, bus, opcode, opcode_pc) {
-            Ok(cycles) => {
+            Ok(()) => {
                 // Si la instrucción fue DI, `ei_pending` ya se habrá cancelado.
                 if ei_was_pending && self.ei_pending {
                     self.ime = true;
                     self.ei_pending = false;
                 }
-                Ok(cycles)
+                Ok(self.step_cycles)
             }
             Err(err) => {
                 // Opcode ilegal: la CPU queda bloqueada en ese PC y cada
@@ -86,6 +93,25 @@ impl Cpu {
                 Err(err)
             }
         }
+    }
+
+    /// Avanza los periféricos del bus 1 M-cycle (4 T-cycles) y lo suma al paso actual.
+    pub(crate) fn tick_m_cycle(&mut self, bus: &mut Bus) {
+        bus.tick(M_CYCLE);
+        self.step_cycles += M_CYCLE;
+    }
+
+    /// Lee un byte del bus y avanza los periféricos 1 M-cycle (4 T-cycles).
+    pub(crate) fn bus_read(&mut self, bus: &mut Bus, addr: u16) -> u8 {
+        let val = bus.read8(addr);
+        self.tick_m_cycle(bus);
+        val
+    }
+
+    /// Escribe un byte en el bus y avanza los periféricos 1 M-cycle (4 T-cycles).
+    pub(crate) fn bus_write(&mut self, bus: &mut Bus, addr: u16, val: u8) {
+        bus.write8(addr, val);
+        self.tick_m_cycle(bus);
     }
 
     /// Indica si el próximo `step` ejecutará un opcode (y no un HALT en
@@ -102,8 +128,10 @@ impl Cpu {
 
     /// Atiende la interrupción pendiente de mayor prioridad: IME=0, borra su
     /// bit en IF, apila PC y salta al vector. Cuesta 20 T-cycles (5 M-cycles).
-    fn service_interrupt(&mut self, bus: &mut Bus) -> u32 {
-        const INTERRUPT_DISPATCH_CYCLES: u32 = 20;
+    fn service_interrupt(&mut self, bus: &mut Bus) {
+        // 2 M-cycles internos de reconocimiento antes de apilar PC.
+        self.tick_m_cycle(bus);
+        self.tick_m_cycle(bus);
         if let Some(interrupt) = bus.interrupts.highest_pending() {
             self.ime = false;
             self.ei_pending = false;
@@ -113,12 +141,13 @@ impl Cpu {
             self.push16(bus, pc);
             self.regs.pc = interrupt.vector();
         }
-        INTERRUPT_DISPATCH_CYCLES
+        // 1 M-cycle interno final al saltar al vector.
+        self.tick_m_cycle(bus);
     }
 
-    /// Lee el byte en PC y avanza PC (salvo si hay HALT bug pendiente).
-    pub fn fetch8(&mut self, bus: &Bus) -> u8 {
-        let v = bus.read8(self.regs.pc);
+    /// Lee el byte en PC (1 M-cycle) y avanza PC (salvo si hay HALT bug pendiente).
+    pub fn fetch8(&mut self, bus: &mut Bus) -> u8 {
+        let v = self.bus_read(bus, self.regs.pc);
         if self.halt_bug {
             // HALT bug: PC no se incrementa, así que este byte se leerá dos veces.
             self.halt_bug = false;
@@ -128,34 +157,33 @@ impl Cpu {
         v
     }
 
-    /// Lee un inmediato de 16 bits en little-endian (byte bajo primero).
-    pub fn fetch16(&mut self, bus: &Bus) -> u16 {
+    /// Lee un inmediato de 16 bits en little-endian (2 M-cycles, byte bajo primero).
+    pub fn fetch16(&mut self, bus: &mut Bus) -> u16 {
         let lo = self.fetch8(bus);
         let hi = self.fetch8(bus);
         u16::from_le_bytes([lo, hi])
     }
 
-    /// Apila un valor de 16 bits (primero el byte alto, SP decrece).
+    /// Apila un valor de 16 bits (2 M-cycles; primero el byte alto, SP decrece).
     pub fn push16(&mut self, bus: &mut Bus, val: u16) {
         let [lo, hi] = val.to_le_bytes();
         self.regs.sp = self.regs.sp.wrapping_sub(1);
-        bus.write8(self.regs.sp, hi);
+        self.bus_write(bus, self.regs.sp, hi);
         self.regs.sp = self.regs.sp.wrapping_sub(1);
-        bus.write8(self.regs.sp, lo);
+        self.bus_write(bus, self.regs.sp, lo);
     }
 
-    /// Desapila un valor de 16 bits (primero el byte bajo, SP crece).
-    pub fn pop16(&mut self, bus: &Bus) -> u16 {
-        let lo = bus.read8(self.regs.sp);
+    /// Desapila un valor de 16 bits (2 M-cycles; primero el byte bajo, SP crece).
+    pub fn pop16(&mut self, bus: &mut Bus) -> u16 {
+        let lo = self.bus_read(bus, self.regs.sp);
         self.regs.sp = self.regs.sp.wrapping_add(1);
-        let hi = bus.read8(self.regs.sp);
+        let hi = self.bus_read(bus, self.regs.sp);
         self.regs.sp = self.regs.sp.wrapping_add(1);
         u16::from_le_bytes([lo, hi])
     }
 
     /// Lee el registro de 8 bits `r[idx]`: 0=B 1=C 2=D 3=E 4=H 5=L 6=(HL) 7=A.
-    #[must_use]
-    pub fn read_r(&self, bus: &Bus, idx: u8) -> u8 {
+    pub fn read_r(&mut self, bus: &mut Bus, idx: u8) -> u8 {
         match idx & 0x07 {
             0 => self.regs.b,
             1 => self.regs.c,
@@ -163,7 +191,7 @@ impl Cpu {
             3 => self.regs.e,
             4 => self.regs.h,
             5 => self.regs.l,
-            6 => bus.read8(self.regs.hl()),
+            6 => self.bus_read(bus, self.regs.hl()),
             _ => self.regs.a,
         }
     }
@@ -177,7 +205,7 @@ impl Cpu {
             3 => self.regs.e = val,
             4 => self.regs.h = val,
             5 => self.regs.l = val,
-            6 => bus.write8(self.regs.hl(), val),
+            6 => self.bus_write(bus, self.regs.hl(), val),
             _ => self.regs.a = val,
         }
     }
@@ -239,7 +267,7 @@ impl Cpu {
 
     /// `STOP` (2 bytes): implementación mínima. Consume el byte que le sigue y
     /// continúa como un NOP; no apaga el LCD ni espera al joypad.
-    pub fn stop(&mut self, bus: &Bus) {
+    pub fn stop(&mut self, bus: &mut Bus) {
         let _ = self.fetch8(bus);
     }
 }
@@ -398,7 +426,7 @@ mod tests {
         assert_eq!(cpu.regs.pc, 0x0048);
         assert!(!cpu.ime);
         assert_eq!(bus.interrupts.if_reg & 0x1F, 0x04);
-        assert_eq!(cpu.pop16(&bus), PROG);
+        assert_eq!(cpu.pop16(&mut bus), PROG);
     }
 
     #[test]
@@ -410,7 +438,7 @@ mod tests {
         cpu.step(&mut bus).unwrap();
         assert!(cpu.halted);
         assert!(!cpu.will_execute_instruction(&bus));
-        assert_eq!(cpu.step(&mut bus).unwrap(), HALT_IDLE_CYCLES);
+        assert_eq!(cpu.step(&mut bus).unwrap(), M_CYCLE);
         bus.interrupts.if_reg |= 0x04;
         cpu.step(&mut bus).unwrap();
         assert_eq!(cpu.regs.a, 0x02);
@@ -436,5 +464,24 @@ mod tests {
         cpu.step(&mut bus).unwrap(); // INC A en 0x0050: solo una vez
         assert_eq!(cpu.regs.a, 1);
         assert_eq!(cpu.regs.pc, 0x0051);
+    }
+
+    #[test]
+    fn memory_accesses_advance_bus_one_m_cycle_at_a_time() {
+        // LDH (0x04),A reinicia DIV en M3 (tras M1+M2); luego M3 avanza 4 T-cycles.
+        // Después LDH A,(0x04) lee DIV en su M3 (8 T-cycles después -> counter = 12).
+        let (mut cpu, mut bus) = setup(&[0xE0, 0x04, 0xF0, 0x04]);
+        bus.timer.internal_counter = 0x1234;
+
+        assert_eq!(cpu.step(&mut bus).unwrap(), 12);
+        // Tras M3 de LDH (0x04),A solo ha transcurrido 1 M-cycle desde el reset.
+        assert_eq!(bus.timer.internal_counter, 4);
+
+        // Si colocamos el contador justo 8 T-cycles antes de que DIV pase de 0x00 a 0x01,
+        // M1 (fetch 0xF0) y M2 (fetch 0x04) lo llevan a 0x0100 ANTES de leer 0xFF04 en M3.
+        bus.timer.internal_counter = 0x00F8;
+        assert_eq!(cpu.step(&mut bus).unwrap(), 12);
+        assert_eq!(cpu.regs.a, 0x01);
+        assert_eq!(bus.timer.internal_counter, 0x0104);
     }
 }

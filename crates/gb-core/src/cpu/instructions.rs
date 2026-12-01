@@ -7,8 +7,8 @@
 //!          x   |   y   |   z        con  p = y >> 1  y  q = y & 1
 //! ```
 //!
-//! Los ciclos salen de `BASE_CYCLES` (caso "rama no tomada"); los saltos
-//! condicionales tomados suman un extra fijo documentado en cada instrucción.
+//! Cada acceso a memoria (`bus_read` / `bus_write`) y cada ciclo interno
+//! (`tick_m_cycle`) avanza el bus 1 M-cycle (4 T-cycles).
 
 use super::alu;
 use super::cb::execute_cb;
@@ -16,38 +16,6 @@ use super::registers::{FLAG_C, FLAG_Z};
 use crate::bus::Bus;
 use crate::cpu::Cpu;
 use crate::error::{GbError, GbResult};
-
-/// T-cycles de cada opcode base. Para condicionales es el coste de la rama NO tomada.
-/// Los 11 opcodes ilegales (y `0xCB`, que se cuenta en `cb.rs`) valen 0.
-#[rustfmt::skip]
-pub const BASE_CYCLES: [u8; 256] = [
-//  x0  x1  x2  x3  x4  x5  x6  x7  x8  x9  xA  xB  xC  xD  xE  xF
-     4, 12,  8,  8,  4,  4,  8,  4, 20,  8,  8,  8,  4,  4,  8,  4, // 0x
-     4, 12,  8,  8,  4,  4,  8,  4, 12,  8,  8,  8,  4,  4,  8,  4, // 1x
-     8, 12,  8,  8,  4,  4,  8,  4,  8,  8,  8,  8,  4,  4,  8,  4, // 2x
-     8, 12,  8,  8, 12, 12, 12,  4,  8,  8,  8,  8,  4,  4,  8,  4, // 3x
-     4,  4,  4,  4,  4,  4,  8,  4,  4,  4,  4,  4,  4,  4,  8,  4, // 4x
-     4,  4,  4,  4,  4,  4,  8,  4,  4,  4,  4,  4,  4,  4,  8,  4, // 5x
-     4,  4,  4,  4,  4,  4,  8,  4,  4,  4,  4,  4,  4,  4,  8,  4, // 6x
-     8,  8,  8,  8,  8,  8,  4,  8,  4,  4,  4,  4,  4,  4,  8,  4, // 7x
-     4,  4,  4,  4,  4,  4,  8,  4,  4,  4,  4,  4,  4,  4,  8,  4, // 8x
-     4,  4,  4,  4,  4,  4,  8,  4,  4,  4,  4,  4,  4,  4,  8,  4, // 9x
-     4,  4,  4,  4,  4,  4,  8,  4,  4,  4,  4,  4,  4,  4,  8,  4, // Ax
-     4,  4,  4,  4,  4,  4,  8,  4,  4,  4,  4,  4,  4,  4,  8,  4, // Bx
-     8, 12, 12, 16, 12, 16,  8, 16,  8, 16, 12,  0, 12, 24,  8, 16, // Cx
-     8, 12, 12,  0, 12, 16,  8, 16,  8, 16, 12,  0, 12,  0,  8, 16, // Dx
-    12, 12,  8,  0,  0, 16,  8, 16, 16,  4, 16,  0,  0,  0,  8, 16, // Ex
-    12, 12,  8,  4,  0, 16,  8, 16, 12,  8, 16,  4,  0,  0,  8, 16, // Fx
-];
-
-/// Extra de `JR cc,e8` cuando se toma el salto (8 -> 12).
-const JR_TAKEN_EXTRA: u32 = 4;
-/// Extra de `JP cc,a16` cuando se toma el salto (12 -> 16).
-const JP_TAKEN_EXTRA: u32 = 4;
-/// Extra de `CALL cc,a16` cuando se toma la llamada (12 -> 24).
-const CALL_TAKEN_EXTRA: u32 = 12;
-/// Extra de `RET cc` cuando se toma el retorno (8 -> 20).
-const RET_TAKEN_EXTRA: u32 = 12;
 
 /// Campos de bits de un opcode: `x` (7-6), `y` (5-3), `z` (2-0), `p = y >> 1`, `q = y & 1`.
 #[derive(Debug, Clone, Copy)]
@@ -72,15 +40,17 @@ impl Fields {
     }
 }
 
-/// Ejecuta un opcode base usando decodificación por campos de bits `x/y/z` y devuelve los T-cycles.
+/// Ejecuta un opcode base usando decodificación por campos de bits `x/y/z`.
 ///
 /// `opcode_pc` es la dirección donde estaba el opcode (se usa en el error de opcode ilegal).
-pub fn execute_base(cpu: &mut Cpu, bus: &mut Bus, opcode: u8, opcode_pc: u16) -> GbResult<u32> {
+pub fn execute_base(cpu: &mut Cpu, bus: &mut Bus, opcode: u8, opcode_pc: u16) -> GbResult<()> {
     let f = Fields::decode(opcode);
-    let base = u32::from(BASE_CYCLES[usize::from(opcode)]);
 
     match f.x {
-        0 => Ok(execute_x0(cpu, bus, f, base)),
+        0 => {
+            execute_x0(cpu, bus, f);
+            Ok(())
+        }
         1 => {
             if opcode == 0x76 {
                 cpu.enter_halt(bus);
@@ -89,68 +59,62 @@ pub fn execute_base(cpu: &mut Cpu, bus: &mut Bus, opcode: u8, opcode_pc: u16) ->
                 let v = cpu.read_r(bus, f.z);
                 cpu.write_r(bus, f.y, v);
             }
-            Ok(base)
+            Ok(())
         }
         2 => {
             // ALU[y] A, r[z]
             let v = cpu.read_r(bus, f.z);
             alu::alu_op(&mut cpu.regs, f.y, v);
-            Ok(base)
+            Ok(())
         }
-        _ => execute_x3(cpu, bus, f, base, opcode, opcode_pc),
+        _ => execute_x3(cpu, bus, f, opcode, opcode_pc),
     }
 }
 
 /// Bloque `x = 0`: cargas de 16 bits, INC/DEC, saltos relativos y operaciones sobre A.
-fn execute_x0(cpu: &mut Cpu, bus: &mut Bus, f: Fields, base: u32) -> u32 {
+fn execute_x0(cpu: &mut Cpu, bus: &mut Bus, f: Fields) {
     match f.z {
         0 => match f.y {
             // NOP
-            0 => base,
-            // LD (a16),SP: guarda SP en little-endian.
+            0 => {}
+            // LD (a16),SP: guarda SP en little-endian (5 M-cycles).
             1 => {
                 let addr = cpu.fetch16(bus);
                 let [lo, hi] = cpu.regs.sp.to_le_bytes();
-                bus.write8(addr, lo);
-                bus.write8(addr.wrapping_add(1), hi);
-                base
+                cpu.bus_write(bus, addr, lo);
+                cpu.bus_write(bus, addr.wrapping_add(1), hi);
             }
             // STOP: ver `Cpu::stop`.
-            2 => {
-                cpu.stop(bus);
-                base
-            }
-            // JR e8 incondicional.
+            2 => cpu.stop(bus),
+            // JR e8 incondicional (3 M-cycles: fetch, e8, interno).
             3 => {
                 let offset = cpu.fetch8(bus);
                 cpu.jump_relative(offset);
-                base
+                cpu.tick_m_cycle(bus);
             }
-            // JR cc,e8 (y = 4..=7 -> cc = y - 4).
+            // JR cc,e8 (2 M-cycles no tomado, 3 M-cycles tomado).
             _ => {
                 let offset = cpu.fetch8(bus);
                 if cpu.condition(f.y - 4) {
                     cpu.jump_relative(offset);
-                    base + JR_TAKEN_EXTRA
-                } else {
-                    base
+                    cpu.tick_m_cycle(bus);
                 }
             }
         },
         1 => {
             if f.q == 0 {
-                // LD rr,d16
+                // LD rr,d16 (3 M-cycles).
                 let v = cpu.fetch16(bus);
                 cpu.write_rp(f.p, v);
             } else {
-                // ADD HL,rr
+                // ADD HL,rr (2 M-cycles: fetch + ciclo interno ALU 16 bits).
                 let v = cpu.read_rp(f.p);
                 alu::add16_hl(&mut cpu.regs, v);
+                cpu.tick_m_cycle(bus);
             }
-            base
         }
         2 => {
-            // Cargas indirectas con A: (BC), (DE), (HL+), (HL-).
+            // Cargas indirectas con A: (BC), (DE), (HL+), (HL-) (2 M-cycles).
             let addr = match f.p {
                 0 => cpu.regs.bc(),
                 1 => cpu.regs.de(),
@@ -166,14 +130,13 @@ fn execute_x0(cpu: &mut Cpu, bus: &mut Bus, f: Fields, base: u32) -> u32 {
                 }
             };
             if f.q == 0 {
-                bus.write8(addr, cpu.regs.a);
+                cpu.bus_write(bus, addr, cpu.regs.a);
             } else {
-                cpu.regs.a = bus.read8(addr);
+                cpu.regs.a = cpu.bus_read(bus, addr);
             }
-            base
         }
         3 => {
-            // INC rr / DEC rr: no tocan flags.
+            // INC rr / DEC rr: no tocan flags (2 M-cycles: fetch + interno).
             let v = cpu.read_rp(f.p);
             let result = if f.q == 0 {
                 v.wrapping_add(1)
@@ -181,30 +144,27 @@ fn execute_x0(cpu: &mut Cpu, bus: &mut Bus, f: Fields, base: u32) -> u32 {
                 v.wrapping_sub(1)
             };
             cpu.write_rp(f.p, result);
-            base
+            cpu.tick_m_cycle(bus);
         }
         4 => {
-            // INC r
+            // INC r (1 M-cycle reg, 3 M-cycles `(HL)`).
             let v = cpu.read_r(bus, f.y);
             let result = alu::inc8(&mut cpu.regs, v);
             cpu.write_r(bus, f.y, result);
-            base
         }
         5 => {
-            // DEC r
+            // DEC r (1 M-cycle reg, 3 M-cycles `(HL)`).
             let v = cpu.read_r(bus, f.y);
             let result = alu::dec8(&mut cpu.regs, v);
             cpu.write_r(bus, f.y, result);
-            base
         }
         6 => {
-            // LD r,d8
+            // LD r,d8 (2 M-cycles reg, 3 M-cycles `(HL)`).
             let v = cpu.fetch8(bus);
             cpu.write_r(bus, f.y, v);
-            base
         }
         _ => {
-            // Operaciones sobre A y flags.
+            // Operaciones sobre A y flags (1 M-cycle).
             match f.y {
                 0 => alu::rlca(&mut cpu.regs),
                 1 => alu::rrca(&mut cpu.regs),
@@ -215,139 +175,142 @@ fn execute_x0(cpu: &mut Cpu, bus: &mut Bus, f: Fields, base: u32) -> u32 {
                 6 => alu::scf(&mut cpu.regs),
                 _ => alu::ccf(&mut cpu.regs),
             }
-            base
         }
     }
 }
 
 /// Bloque `x = 3`: retornos, pila, saltos absolutos, llamadas, LDH y ALU inmediata.
-fn execute_x3(
-    cpu: &mut Cpu,
-    bus: &mut Bus,
-    f: Fields,
-    base: u32,
-    opcode: u8,
-    opcode_pc: u16,
-) -> GbResult<u32> {
+fn execute_x3(cpu: &mut Cpu, bus: &mut Bus, f: Fields, opcode: u8, opcode_pc: u16) -> GbResult<()> {
     let illegal = GbError::IllegalOpcode {
         opcode,
         pc: opcode_pc,
     };
     match f.z {
         0 => match f.y {
-            // RET cc
+            // RET cc: M2 interno para evaluar condición; si se toma, pop16 + M5 interno.
             0..=3 => {
+                cpu.tick_m_cycle(bus);
                 if cpu.condition(f.y) {
                     cpu.regs.pc = cpu.pop16(bus);
-                    Ok(base + RET_TAKEN_EXTRA)
-                } else {
-                    Ok(base)
+                    cpu.tick_m_cycle(bus);
                 }
+                Ok(())
             }
-            // LDH (a8),A  ->  (0xFF00 + a8)
+            // LDH (a8),A  ->  (0xFF00 + a8) (3 M-cycles).
             4 => {
                 let offset = cpu.fetch8(bus);
-                bus.write8(0xFF00 | u16::from(offset), cpu.regs.a);
-                Ok(base)
+                cpu.bus_write(bus, 0xFF00 | u16::from(offset), cpu.regs.a);
+                Ok(())
             }
-            // ADD SP,e8
+            // ADD SP,e8 (4 M-cycles: fetch, e8, 2 internos).
             5 => {
                 let offset = cpu.fetch8(bus);
                 cpu.regs.sp = alu::sp_plus_e8(&mut cpu.regs, offset);
-                Ok(base)
+                cpu.tick_m_cycle(bus);
+                cpu.tick_m_cycle(bus);
+                Ok(())
             }
-            // LDH A,(a8)
+            // LDH A,(a8) (3 M-cycles).
             6 => {
                 let offset = cpu.fetch8(bus);
-                cpu.regs.a = bus.read8(0xFF00 | u16::from(offset));
-                Ok(base)
+                cpu.regs.a = cpu.bus_read(bus, 0xFF00 | u16::from(offset));
+                Ok(())
             }
-            // LD HL,SP+e8
+            // LD HL,SP+e8 (3 M-cycles: fetch, e8, interno).
             _ => {
                 let offset = cpu.fetch8(bus);
                 let v = alu::sp_plus_e8(&mut cpu.regs, offset);
                 cpu.regs.set_hl(v);
-                Ok(base)
+                cpu.tick_m_cycle(bus);
+                Ok(())
             }
         },
         1 => {
             if f.q == 0 {
-                // POP rr (con AF el setter enmascara el nibble bajo de F).
+                // POP rr (3 M-cycles).
                 let v = cpu.pop16(bus);
                 cpu.write_rp2(f.p, v);
             } else {
                 match f.p {
-                    // RET
-                    0 => cpu.regs.pc = cpu.pop16(bus),
-                    // RETI: activa IME de inmediato (sin retraso, a diferencia de EI).
+                    // RET (4 M-cycles: fetch, pop16, interno).
+                    0 => {
+                        cpu.regs.pc = cpu.pop16(bus);
+                        cpu.tick_m_cycle(bus);
+                    }
+                    // RETI: activa IME de inmediato (4 M-cycles).
                     1 => {
                         cpu.regs.pc = cpu.pop16(bus);
+                        cpu.tick_m_cycle(bus);
                         cpu.ime = true;
                         cpu.ei_pending = false;
                     }
-                    // JP HL
+                    // JP HL (1 M-cycle).
                     2 => cpu.regs.pc = cpu.regs.hl(),
-                    // LD SP,HL
-                    _ => cpu.regs.sp = cpu.regs.hl(),
+                    // LD SP,HL (2 M-cycles: fetch + interno).
+                    _ => {
+                        cpu.regs.sp = cpu.regs.hl();
+                        cpu.tick_m_cycle(bus);
+                    }
                 }
             }
-            Ok(base)
+            Ok(())
         }
         2 => match f.y {
-            // JP cc,a16
+            // JP cc,a16 (3 M-cycles no tomado, 4 M-cycles tomado).
             0..=3 => {
                 let addr = cpu.fetch16(bus);
                 if cpu.condition(f.y) {
                     cpu.regs.pc = addr;
-                    Ok(base + JP_TAKEN_EXTRA)
-                } else {
-                    Ok(base)
+                    cpu.tick_m_cycle(bus);
                 }
+                Ok(())
             }
-            // LD (C),A  ->  (0xFF00 + C)
+            // LD (C),A  ->  (0xFF00 + C) (2 M-cycles).
             4 => {
-                bus.write8(0xFF00 | u16::from(cpu.regs.c), cpu.regs.a);
-                Ok(base)
+                cpu.bus_write(bus, 0xFF00 | u16::from(cpu.regs.c), cpu.regs.a);
+                Ok(())
             }
-            // LD (a16),A
+            // LD (a16),A (4 M-cycles).
             5 => {
                 let addr = cpu.fetch16(bus);
-                bus.write8(addr, cpu.regs.a);
-                Ok(base)
+                cpu.bus_write(bus, addr, cpu.regs.a);
+                Ok(())
             }
-            // LD A,(C)
+            // LD A,(C) (2 M-cycles).
             6 => {
-                cpu.regs.a = bus.read8(0xFF00 | u16::from(cpu.regs.c));
-                Ok(base)
+                cpu.regs.a = cpu.bus_read(bus, 0xFF00 | u16::from(cpu.regs.c));
+                Ok(())
             }
-            // LD A,(a16)
+            // LD A,(a16) (4 M-cycles).
             _ => {
                 let addr = cpu.fetch16(bus);
-                cpu.regs.a = bus.read8(addr);
-                Ok(base)
+                cpu.regs.a = cpu.bus_read(bus, addr);
+                Ok(())
             }
         },
         3 => match f.y {
-            // JP a16
+            // JP a16 (4 M-cycles: fetch, a16, interno).
             0 => {
                 cpu.regs.pc = cpu.fetch16(bus);
-                Ok(base)
+                cpu.tick_m_cycle(bus);
+                Ok(())
             }
-            // Prefijo CB: su módulo devuelve los ciclos totales (prefijo incluido).
+            // Prefijo CB.
             1 => {
                 let cb_opcode = cpu.fetch8(bus);
-                execute_cb(cpu, bus, cb_opcode)
+                execute_cb(cpu, bus, cb_opcode);
+                Ok(())
             }
-            // DI: efecto inmediato y cancela un EI pendiente.
+            // DI: efecto inmediato y cancela un EI pendiente (1 M-cycle).
             6 => {
                 cpu.ime = false;
                 cpu.ei_pending = false;
-                Ok(base)
+                Ok(())
             }
-            // EI: IME se activa tras la SIGUIENTE instrucción (lo resuelve `Cpu::step`).
+            // EI: IME se activa tras la SIGUIENTE instrucción (1 M-cycle).
             7 => {
                 cpu.ei_pending = true;
-                Ok(base)
+                Ok(())
             }
             // 0xD3, 0xDB, 0xE3, 0xEB: ilegales.
             _ => Err(illegal),
@@ -360,37 +323,36 @@ fn execute_x3(
             let addr = cpu.fetch16(bus);
             if cpu.condition(f.y) {
                 cpu.call(bus, addr);
-                Ok(base + CALL_TAKEN_EXTRA)
-            } else {
-                Ok(base)
             }
+            Ok(())
         }
         5 => {
             if f.q == 0 {
-                // PUSH rr
+                // PUSH rr (4 M-cycles: fetch, ciclo interno ANTES de apilar, 2 escrituras).
                 let v = cpu.read_rp2(f.p);
+                cpu.tick_m_cycle(bus);
                 cpu.push16(bus, v);
-                Ok(base)
+                Ok(())
             } else if f.p == 0 {
-                // CALL a16
+                // CALL a16 (6 M-cycles).
                 let addr = cpu.fetch16(bus);
                 cpu.call(bus, addr);
-                Ok(base)
+                Ok(())
             } else {
                 // 0xDD, 0xED, 0xFD: ilegales.
                 Err(illegal)
             }
         }
         6 => {
-            // ALU[y] A,d8
+            // ALU[y] A,d8 (2 M-cycles).
             let v = cpu.fetch8(bus);
             alu::alu_op(&mut cpu.regs, f.y, v);
-            Ok(base)
+            Ok(())
         }
         _ => {
-            // RST n: llamada a la dirección y * 8.
+            // RST n: llamada a la dirección y * 8 (4 M-cycles).
             cpu.call(bus, u16::from(f.y) * 8);
-            Ok(base)
+            Ok(())
         }
     }
 }
@@ -412,8 +374,10 @@ impl Cpu {
         self.regs.pc = self.regs.pc.wrapping_add(offset as i8 as i16 as u16);
     }
 
-    /// Apila PC y salta a `addr` (`CALL` y `RST`).
+    /// Ciclo interno previo, apila PC y salta a `addr` (`CALL` y `RST`).
     fn call(&mut self, bus: &mut Bus, addr: u16) {
+        // En hardware el ciclo interno ocurre antes de escribir en la pila.
+        self.tick_m_cycle(bus);
         let pc = self.regs.pc;
         self.push16(bus, pc);
         self.regs.pc = addr;

@@ -6,8 +6,10 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-// Dependencia de audio reservada para la fase de sonido (APU).
-use cpal as _;
+mod audio;
+
+use audio::AudioOutput;
+use gb_core::apu::StereoSample;
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -353,6 +355,22 @@ fn run_window(
     let mut doctor = open_doctor_writer(cli, gb)?;
     let serial_to_stderr = cli.doctor && cli.doctor_out.is_none();
 
+    let audio = if cli.no_audio {
+        None
+    } else {
+        match AudioOutput::new() {
+            Ok(out) => {
+                gb.bus.apu.set_sample_rate(out.sample_rate());
+                Some(out)
+            }
+            Err(err) => {
+                eprintln!("Aviso: audio desactivado ({err}).");
+                None
+            }
+        }
+    };
+    let mut audio_scratch: Vec<StereoSample> = Vec::with_capacity(1024);
+
     let mut rgb_buffer = [0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
     render_to_rgb32(gb.framebuffer(), cli.palette, &mut rgb_buffer);
 
@@ -368,6 +386,9 @@ fn run_window(
         if window.is_key_pressed(Key::P, KeyRepeat::No) {
             paused = !paused;
             if paused {
+                if let Some(out) = &audio {
+                    out.clear();
+                }
                 window.set_title(&format!("rustboy - {game_title} | [PAUSA]"));
             } else {
                 next_deadline = Instant::now() + FRAME_DURATION;
@@ -390,6 +411,10 @@ fn run_window(
             if cli.doctor {
                 reset_gb.bus.fixed_ly = true;
             }
+            if let Some(out) = &audio {
+                reset_gb.bus.apu.set_sample_rate(out.sample_rate());
+                out.clear();
+            }
             *gb = reset_gb;
             render_to_rgb32(gb.framebuffer(), cli.palette, &mut rgb_buffer);
             next_deadline = Instant::now() + FRAME_DURATION;
@@ -409,6 +434,11 @@ fn run_window(
 
         if !paused {
             step_one_frame(gb, &mut doctor)?;
+            if let Some(out) = &audio {
+                audio_scratch.clear();
+                gb.drain_audio_samples(&mut audio_scratch);
+                out.push_samples(&audio_scratch);
+            }
             if cli.serial {
                 flush_serial(gb, serial_to_stderr)?;
             }
@@ -438,12 +468,14 @@ fn run_window(
             save_timer = Instant::now();
         }
 
-        // Limitador de velocidad: 59,7275 FPS normales, sin límite con Tab, reposo ligero en pausa.
+        // Limitador de velocidad: con audio manda el buffer; sin audio, 59,7275 FPS.
         if paused {
             thread::sleep(Duration::from_millis(16));
             next_deadline = Instant::now() + FRAME_DURATION;
         } else if turbo {
             next_deadline = Instant::now() + FRAME_DURATION;
+        } else if let Some(out) = &audio {
+            out.wait_for_buffer_space();
         } else {
             pace_frame(&mut next_deadline);
         }

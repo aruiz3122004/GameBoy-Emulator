@@ -17,15 +17,12 @@
 use super::registers::{Registers, FLAG_C, FLAG_H, FLAG_N, FLAG_Z};
 use crate::bus::Bus;
 use crate::cpu::Cpu;
-use crate::error::GbResult;
 
-/// Índice de `(HL)` dentro de la tabla `r[z]`.
-const HL_INDIRECT: u8 = 6;
-
-/// Ejecuta una instrucción `0xCB` (rotaciones, desplazamientos y bits) y devuelve los T-cycles.
+/// Ejecuta una instrucción `0xCB` (rotaciones, desplazamientos y bits).
 ///
-/// Los ciclos devueltos incluyen los 4 del byte de prefijo `0xCB`.
-pub fn execute_cb(cpu: &mut Cpu, bus: &mut Bus, cb_opcode: u8) -> GbResult<u32> {
+/// Los M-cycles salen de cada acceso real al bus: `read_r` y `write_r` solo
+/// consumen ciclo cuando `z == 6` (`(HL)`).
+pub fn execute_cb(cpu: &mut Cpu, bus: &mut Bus, cb_opcode: u8) {
     let x = cb_opcode >> 6;
     let y = (cb_opcode >> 3) & 0x07;
     let z = cb_opcode & 0x07;
@@ -50,19 +47,6 @@ pub fn execute_cb(cpu: &mut Cpu, bus: &mut Bus, cb_opcode: u8) -> GbResult<u32> 
             // SET y,r: pone el bit a 1 (no toca flags).
             cpu.write_r(bus, z, value | (1 << y));
         }
-    }
-
-    Ok(cb_cycles(x, z))
-}
-
-/// T-cycles de un opcode CB según el bloque `x` y el operando `z`.
-const fn cb_cycles(x: u8, z: u8) -> u32 {
-    if z != HL_INDIRECT {
-        8
-    } else if x == 1 {
-        12
-    } else {
-        16
     }
 }
 

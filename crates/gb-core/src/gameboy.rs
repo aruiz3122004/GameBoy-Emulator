@@ -38,12 +38,13 @@ impl GameBoy {
         Ok(Self { cpu, bus })
     }
 
-    /// Ejecuta una única instrucción de CPU (o atiende una interrupción) y avanza
-    /// todos los periféricos del bus con los T-cycles consumidos.
+    /// Ejecuta una única instrucción de CPU (o atiende una interrupción).
+    ///
+    /// La propia CPU avanza el bus 1 M-cycle (4 T-cycles) en cada acceso a
+    /// memoria o ciclo interno, por lo que los periféricos van sincronizados
+    /// ciclo a ciclo con la instrucción.
     pub fn step(&mut self) -> GbResult<u32> {
-        let cycles = self.cpu.step(&mut self.bus)?;
-        self.bus.tick(cycles);
-        Ok(cycles)
+        self.cpu.step(&mut self.bus)
     }
 
     /// Ejecuta instrucciones hasta completar al menos un frame (70.224 T-cycles)
