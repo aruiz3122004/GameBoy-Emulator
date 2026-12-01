@@ -30,7 +30,7 @@ pub struct Bus {
     pub hram: [u8; HRAM_SIZE],
     pub boot_rom: Option<[u8; 256]>,
     pub boot_rom_enabled: bool,
-    /// Activa el bloqueo de VRAM (modo 3) y OAM (modos 2 y 3); desactivado hasta la Fase 7.
+    /// Activa el bloqueo de VRAM (modo 3) y OAM (modos 2 y 3); activo por defecto desde Fase 7.
     pub ppu_memory_lock: bool,
     /// Si está activo, LY (`0xFF44`) lee siempre `0x90` (sin PPU o con `--doctor`).
     pub fixed_ly: bool,
@@ -64,7 +64,7 @@ impl Bus {
             hram: [0; HRAM_SIZE],
             boot_rom,
             boot_rom_enabled,
-            ppu_memory_lock: false,
+            ppu_memory_lock: true,
             fixed_ly: false,
             dma_reg: 0xFF,
             dma_active: false,
@@ -231,13 +231,16 @@ impl Bus {
 
     /// Comprueba si el acceso de la CPU a VRAM está bloqueado por la PPU.
     const fn is_vram_locked(&self) -> bool {
-        self.ppu_memory_lock && matches!(self.ppu.mode, PpuMode::Drawing)
+        self.ppu_memory_lock
+            && self.ppu.is_lcd_enabled()
+            && matches!(self.ppu.mode, PpuMode::Drawing)
     }
 
     /// Comprueba si el acceso de la CPU a OAM está bloqueado por OAM DMA o por la PPU.
     const fn is_oam_locked(&self) -> bool {
         self.dma_active
             || (self.ppu_memory_lock
+                && self.ppu.is_lcd_enabled()
                 && matches!(self.ppu.mode, PpuMode::OamScan | PpuMode::Drawing))
     }
 
@@ -361,23 +364,37 @@ mod tests {
     #[test]
     fn ppu_lock_flag_controls_vram_and_oam_access() {
         let mut bus = dummy_bus(None);
-        bus.ppu.mode = PpuMode::Drawing;
+        assert!(bus.ppu_memory_lock);
 
-        // Con `ppu_memory_lock == false` (por defecto hasta Fase 7), permite acceso normal.
+        // En HBlank, tanto VRAM como OAM son accesibles con el bloqueo activo.
+        bus.ppu.mode = PpuMode::HBlank;
         bus.write8(0x8000, 0x33);
         bus.write8(0xFE00, 0x44);
         assert_eq!(bus.read8(0x8000), 0x33);
         assert_eq!(bus.read8(0xFE00), 0x44);
 
-        // Con `ppu_memory_lock == true`, modo 3 bloquea tanto VRAM como OAM.
-        bus.ppu_memory_lock = true;
+        // En Modo 2 (OAM Scan), OAM está bloqueada pero VRAM sigue accesible.
+        bus.ppu.mode = PpuMode::OamScan;
+        assert_eq!(bus.read8(0x8000), 0x33);
+        assert_eq!(bus.read8(0xFE00), 0xFF);
+        bus.write8(0xFE00, 0x88);
+
+        // En Modo 3 (Drawing), tanto VRAM como OAM están bloqueadas.
+        bus.ppu.mode = PpuMode::Drawing;
         assert_eq!(bus.read8(0x8000), 0xFF);
         assert_eq!(bus.read8(0xFE00), 0xFF);
         bus.write8(0x8000, 0x77);
-        bus.write8(0xFE00, 0x88);
+        bus.write8(0xFE00, 0x99);
 
-        // En HBlank vuelven a ser visibles sin haberse sobrescrito.
-        bus.ppu.mode = PpuMode::HBlank;
+        // Con el LCD apagado (LCDC.7 = 0), VRAM y OAM nunca se bloquean por modo PPU.
+        bus.write8(0xFF40, 0x00);
+        assert_eq!(bus.read8(0x8000), 0x33);
+        assert_eq!(bus.read8(0xFE00), 0x44);
+
+        // Si se desactiva el flag manualmente, permite acceso incluso en Modo 3 con LCD encendido.
+        bus.write8(0xFF40, 0x91);
+        bus.ppu.mode = PpuMode::Drawing;
+        bus.ppu_memory_lock = false;
         assert_eq!(bus.read8(0x8000), 0x33);
         assert_eq!(bus.read8(0xFE00), 0x44);
     }
@@ -402,6 +419,8 @@ mod tests {
         // Último M-cycle (4 T-cycles): transferencia completa de los 160 bytes.
         bus.tick(4);
         assert!(!bus.dma_active);
+        // Colocamos la PPU en HBlank para leer OAM a través del bus con bloqueo activo.
+        bus.ppu.mode = PpuMode::HBlank;
         for i in 0..160u16 {
             assert_eq!(bus.read8(0xFE00 + i), (i as u8).wrapping_mul(3));
         }
